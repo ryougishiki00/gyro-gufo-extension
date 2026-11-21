@@ -1522,7 +1522,6 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   s->linear_.resize(c.num_layers);
   s->attention_.resize(c.num_layers);
   auto& a = s->allocations_;
-  const std::size_t kv_row = c.AttentionKvDim();
   const std::size_t conv_elems =
       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
@@ -1537,8 +1536,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   const auto grow =
       [&](std::vector<std::shared_ptr<gufo::mem::Region>>& regions) {
         auto region = gufo::mem::Region::Create(
-            {.row_bytes = kv_row * sizeof(__half), .rows = max_context},
-            error_msg, s->account_);
+            {.row_bytes = c.KvRowBytes(), .rows = max_context}, error_msg,
+            s->account_);
         if (!region) {
           a.push_back(nullptr);
           return static_cast<__half*>(nullptr);
@@ -1851,8 +1850,7 @@ std::size_t Executor::SessionBytes(
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
-  const std::size_t kv =
-      2 * std::size_t{max_context} * c.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv = 2 * std::size_t{max_context} * c.KvRowBytes();
   const std::size_t index =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
           c.indexer_head_dim * sizeof(float) +
@@ -3069,7 +3067,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == 13312 && l.attn_qkv.cols == 2560 &&
         c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-        c.rotary_dim == 64;
+        c.rotary_dim == 64 && !c.kv_q8;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
@@ -3090,7 +3088,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, c.num_heads,
           c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
-          c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, c.kv_q8);
       if (!prepared) {
         UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, c.num_heads, c.head_dim, kv_row, stream_);
@@ -3117,8 +3115,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
          c.rope_theta, stream_, s.rope, yarn_);
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
-    StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
-    StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_, c.kv_q8);
+    StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_, c.kv_q8);
   }
 
   // Raw keys survive only until pooling. The ring holds the initial
@@ -3195,13 +3193,38 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // does not depend on where the prefill chunks fall. The sparse part goes
   // first: it is the launch that can be refused.
   const auto attend = [&](std::uint32_t first, std::uint32_t rows, bool last) {
-    const std::uint32_t pos = start_pos + first;
-    const std::uint32_t dense_rows = mask != nullptr && pos < c.indexer_top_k
-                                         ? std::min(rows, c.indexer_top_k - pos)
-                                         : 0;
+    const std::uint32_t at_pos = start_pos + first;
+    const std::uint32_t dense_rows =
+        mask != nullptr && at_pos < c.indexer_top_k
+            ? std::min(rows, c.indexer_top_k - at_pos)
+            : 0;
     const auto at = [&](std::uint32_t row) {
       return std::size_t{first + row} * c.AttentionQDim();
     };
+    if (c.kv_q8) {
+      // The WMMA tiles read F16 cache rows, so with a Q8_0 cache both the
+      // dense window and the selected keys sweep through the per-token
+      // kernel: a null mask attends every causal key, the mask attends the
+      // indexer's selection. `last` has no shortcut here; the kernel
+      // computes every row of the slice.
+      if (dense_rows != 0) {
+        rocm::Attention(s_.q + at(0), s.k_cache, s.v_cache, nullptr,
+                        mask_words_, s_.ctx + at(0), nullptr, 1, dense_rows,
+                        pos, c.num_heads, c.num_kv_heads, c.head_dim,
+                        c.compress_ratio, stream_, nullptr, nullptr, 0, 0,
+                        first, true);
+      }
+      if (dense_rows != rows) {
+        rocm::Attention(
+            s_.q + at(dense_rows), s.k_cache, s.v_cache,
+            mask ? mask + std::size_t{first + dense_rows} * mask_words_
+                 : nullptr,
+            mask_words_, s_.ctx + at(dense_rows), nullptr, 1, rows - dense_rows,
+            pos, c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+            stream_, nullptr, nullptr, 0, 0, first + dense_rows, true);
+      }
+      return true;
+    }
     return (dense_rows == rows ||
             WmmaCausalAttention(
                 s_.q + at(dense_rows), s_.attn_gate + at(dense_rows), s.k_cache,
@@ -3209,12 +3232,12 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                 mask ? mask + std::size_t{first + dense_rows} * mask_words_
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
-                pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
+                at_pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
                 c.compress_ratio, stream_, last)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
-                                dense_rows, pos, c.num_heads, c.num_kv_heads,
+                                dense_rows, at_pos, c.num_heads, c.num_kv_heads,
                                 c.head_dim, c.compress_ratio, stream_, last));
   };
   if (checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens) {
@@ -3232,10 +3255,22 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       }
       first = std::max(first, end);
     }
+    if (c.kv_q8) {
+      // The per-token kernel carries no output gate; WMMA applies it in-kernel.
+      SigmoidMul(s_.ctx, s_.attn_gate,
+                 static_cast<std::size_t>(n_tokens) * c.AttentionQDim(),
+                 stream_);
+    }
     return !project_output ||
            Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
+    if (c.kv_q8) {
+      // The per-token kernel carries no output gate; WMMA applies it in-kernel.
+      SigmoidMul(s_.ctx, s_.attn_gate,
+                 static_cast<std::size_t>(n_tokens) * c.AttentionQDim(),
+                 stream_);
+    }
     return !project_output ||
            Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
   }
@@ -3248,7 +3283,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                   c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
                   split ? s_.attn_counts : nullptr,
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-                  c.indexer_top_k);
+                  c.indexer_top_k, 0, c.kv_q8);
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
@@ -4487,6 +4522,7 @@ struct SnapshotHeader {
   std::uint32_t conv_elems;
   std::uint32_t state_elems;
   std::uint32_t kv_row;
+  std::uint32_t kv_q8;  // Q8_0 K/V rows (20-byte blocks) rather than halves
   std::uint32_t indexer_head_dim;
   std::uint32_t compress_ratio;
   std::uint32_t hc_dim;
@@ -4522,6 +4558,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
   h.kv_row = c.AttentionKvDim();
+  h.kv_q8 = c.kv_q8 ? 1 : 0;
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
   h.hc_dim = c.HcDim();
@@ -4545,12 +4582,19 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
   return h;
 }
 
+/// Device bytes per snapshot K (or V) row: F16 halves, or Q8_0's 20-byte
+/// blocks of 16 values.
+std::uint64_t HeaderKvRowBytes(const SnapshotHeader& h) {
+  return h.kv_q8 != 0 ? ((h.kv_row + 15) / 16) * 20
+                      : std::uint64_t{h.kv_row} * sizeof(__half);
+}
+
 /// Whether `h` describes this executor's geometry (positions aside).
 bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
   return h.magic == mine.magic && h.num_layers == mine.num_layers &&
          h.full_attention_interval == mine.full_attention_interval &&
          h.conv_elems == mine.conv_elems && h.state_elems == mine.state_elems &&
-         h.kv_row == mine.kv_row &&
+         h.kv_row == mine.kv_row && h.kv_q8 == mine.kv_q8 &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
@@ -4600,7 +4644,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     return 0;
   }
   const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+      std::uint64_t{h.position} * HeaderKvRowBytes(h);
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -4611,9 +4655,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+                  HeaderKvRowBytes(h)) ||
           !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+                  HeaderKvRowBytes(h))) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -4661,13 +4705,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
     const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+        std::uint64_t{h.mtp_position} * HeaderKvRowBytes(h);
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft K cache", HeaderKvRowBytes(h), true) ||
         !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft V cache", HeaderKvRowBytes(h), true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,
             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
@@ -5582,11 +5624,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
               std::size_t{2} * c.AttentionQDim() * layout.RowBytes();
     kv.rows = 2 * c.AttentionKvDim();
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
-        !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
-                          nullptr, attn.k_cache, attn.v_cache, n, 0,
-                          c.num_kv_heads, c.head_dim, c.rotary_dim,
-                          &session.control_->mtp_position, c.rope_theta,
-                          c.rms_eps, stream_, attn.rope, false, yarn_)) {
+        !PrepareAttention(
+            s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr, nullptr,
+            attn.k_cache, attn.v_cache, n, 0, c.num_kv_heads, c.head_dim,
+            c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
+            c.rms_eps, stream_, attn.rope, false, yarn_, c.kv_q8)) {
       AssignError(error_msg, "MTP cache projection failed");
       return false;
     }

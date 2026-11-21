@@ -900,6 +900,8 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .kv_q8 = options.kv_q8,
+          .expert_cache_bytes = options.expert_cache_bytes,
       },
       &load_error);
   if (!model) {

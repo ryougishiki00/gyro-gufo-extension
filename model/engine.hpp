@@ -57,6 +57,15 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// Store attention K/V as Q8_0 blocks (llama.cpp's `--cache-type-k q8_0`):
+  /// 1.25 bytes per value instead of 2, at a per-16-value fp32 scale. The
+  /// indexer's pooled keys and the linear-attention states are unaffected.
+  /// Requires `AttentionKvDim() % 16 == 0`.
+  bool kv_q8 = false;
+  /// Device bytes the streamed routed-expert caches may hold in total, or 0
+  /// to upload every expert as usual. Only TQ2_T routed tensors stream, and
+  /// streaming forces the routed passes to run eagerly.
+  std::size_t expert_cache_bytes = 0;
 };
 
 class Session;

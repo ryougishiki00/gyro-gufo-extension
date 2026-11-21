@@ -120,6 +120,14 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
+  if (options.kv_q8) {
+    if (m->weights_->config.AttentionKvDim() % 16 != 0) {
+      AssignError(error_msg,
+                  "q8_0 K/V cache needs an attention KV row divisible by 16");
+      return nullptr;
+    }
+    m->weights_->config.kv_q8 = true;
+  }
   const Config& c = m->weights_->config;
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +

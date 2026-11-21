@@ -98,6 +98,15 @@ struct Config {
   [[nodiscard]] std::uint32_t AttentionKvDim() const noexcept {
     return num_kv_heads * head_dim;
   }
+  /// True when the K/V context cache is stored as Q8_0 blocks (20 bytes per
+  /// 16 values) instead of F16 halves. Set from `ModelOptions`, not the
+  /// artifact; the kernels require `AttentionKvDim() % 16 == 0` when on.
+  bool kv_q8{false};
+  /// Device bytes for one token's K (or V) cache row.
+  [[nodiscard]] std::size_t KvRowBytes() const noexcept {
+    const std::size_t dim = AttentionKvDim();
+    return kv_q8 ? ((dim + 15) / 16) * 20 : dim * 2;
+  }
   [[nodiscard]] std::uint32_t PleEmbeddingDim() const noexcept {
     return ple_heads * ple_head_dim;
   }
