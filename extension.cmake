@@ -108,6 +108,7 @@ if(ENGINE_ENABLE_HIP)
       model/runner.cpp
       model/drivers.cpp
       model/gyro_provider.cpp
+      model/expert_stream.cpp
       model/kernels/rocm/blaslt.cpp
       model/kernels/rocm/device_model.cpp
       model/kernels/rocm/executor.cpp

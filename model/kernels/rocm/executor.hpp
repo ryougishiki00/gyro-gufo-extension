@@ -763,6 +763,10 @@ private:
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
   Options options_;
+  /// Routing ids copied back for streamed experts (one per batch slot), and
+  /// the per-tensor marks that keep an expert from being ensured twice.
+  mutable std::vector<std::int32_t> host_ids_;
+  mutable std::vector<char> expert_seen_;
   [[nodiscard]] std::shared_ptr<SnapshotAllocator> GetSnapshotAllocator() const;
   mutable std::once_flag snapshot_allocator_once_;
   mutable std::shared_ptr<SnapshotAllocator> snapshot_allocator_;

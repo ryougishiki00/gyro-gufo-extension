@@ -4,11 +4,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "model/expert_stream.hpp"
 #include "model/weights.hpp"
 
 namespace gufo::gyro::rocm {
@@ -24,6 +26,14 @@ struct DeviceTensor {
   /// T = H_128·diag(signs); kernels apply T to their input instead. Null when
   /// the tensor is stored unrotated.
   const float* hadamard{nullptr};
+  /// Device bytes per stacked expert. 0 selects the tensor's own encoded
+  /// size; a streamed tensor reports its slot size, which is larger because
+  /// slots round to the device's mapping granularity.
+  std::size_t expert_stride_bytes{0};
+  /// When the tensor's experts are streamed from disk, the cache that backs
+  /// them: `data` is its base address and an expert must be ensured before a
+  /// launch reads it. Null for resident tensors.
+  StreamedExperts* stream{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
@@ -102,9 +112,17 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr, std::size_t expert_cache_bytes = 0);
 
   const Config& config() const noexcept { return config_; }
+  /// Whether any routed expert tensor is streamed from disk rather than
+  /// uploaded. Streaming decides residency from host state, so a captured
+  /// graph cannot replay it.
+  bool expert_streaming() const noexcept { return !streamed_.empty(); }
+  /// Device bytes the streamed expert caches may hold in total.
+  std::size_t expert_cache_bytes() const noexcept {
+    return expert_cache_bytes_;
+  }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The leading output() rows the MTP draft head scores (see
@@ -153,6 +171,12 @@ private:
   DeviceModel() = default;
 
   Config config_;
+  /// Declared before the layers so a streamed cache outlives the DeviceTensor
+  /// that points into it.
+  std::vector<std::unique_ptr<StreamedExperts>> streamed_;
+  /// Direct-read descriptors kept open for those caches, one per shard.
+  std::vector<platform::PlatformFile> expert_fds_;
+  std::size_t expert_cache_bytes_{0};
   DeviceTensor token_embd_;
   DeviceTensor output_;
   std::size_t output_bytes_{0};

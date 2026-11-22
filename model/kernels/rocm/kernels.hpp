@@ -336,13 +336,16 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; TQ2_T needs
 /// k % 128 == 0 and its `codebook` (DeviceModel::tq_codebook; x then holds the
 /// rotated rows, TrellisRotateRows); other types and tile widths return false.
+/// `expert_stride` is the device bytes per stacked expert: 0 selects the
+/// encoded size, and a streamed TQ2_T tensor reports its slot size.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream,
-                   const std::uint32_t* codebook = nullptr);
+                   const std::uint32_t* codebook = nullptr,
+                   std::size_t expert_stride = 0);
 
 /// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. Uses the same
 /// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two

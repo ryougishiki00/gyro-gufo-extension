@@ -31,13 +31,16 @@ inline constexpr int kTrellisCodebookPoints = 2048;
 /// m = expert width rows of k = hidden columns. Inactive ids (< 0) write
 /// zeros. `signs` rotates x when the weights are stored rotated (else null).
 /// Tokens routed to the same expert share each weight decode; a token's
-/// result does not depend on the others. Requires k == 2560, m % 64 == 0,
-/// used <= 32 and tokens * used <= 512.
+/// result does not depend on the others. `expert_stride` is the device bytes
+/// per expert matrix; 0 selects the encoded size, and a streamed tensor passes
+/// its slot size instead, which is larger because slots round to the mapping
+/// granularity. Requires k == 2560, m % 64 == 0, used <= 32 and
+/// tokens * used <= 512.
 bool TrellisGatedVec(const void* gate, const void* up, const float* x,
                      const float* signs, const std::uint32_t* codebook,
                      const std::int32_t* ids, float* out, std::uint32_t m,
                      std::uint32_t k, std::uint32_t tokens, std::uint32_t used,
-                     hipStream_t stream);
+                     hipStream_t stream, std::size_t expert_stride = 0);
 
 /// Routed TQ2_T down projection of the tokens * used independent slot
 /// rows: out[s][r] = w_e·x_s, e = ids[s], for m = hidden rows of k = expert
@@ -48,7 +51,7 @@ bool TrellisDownVec(const void* w, const float* x, const float* signs,
                     const std::uint32_t* codebook, const std::int32_t* ids,
                     float* out, std::uint32_t m, std::uint32_t k,
                     std::uint32_t tokens, std::uint32_t used,
-                    hipStream_t stream);
+                    hipStream_t stream, std::size_t expert_stride = 0);
 
 /// out[r] = T·x[r] as F16 for `rows` rows of k (k % 128 == 0), the input of
 /// the routed F16 WMMA GEMM over rotated weights. `in_f32` or `in_f16` is

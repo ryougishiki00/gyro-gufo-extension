@@ -1028,6 +1028,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
       options.max_speculative, 1, e->options_.max_logit_rows);
+  // Streamed experts dedupe their batch's ids per tensor; the id buffer grows
+  // to whatever a batch needs.
+  e->expert_seen_.assign(model.config().num_experts, 0);
   if (gfn_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
@@ -3614,19 +3617,93 @@ bool Executor::TrellisExperts(const DeviceLayer& l, const float* x, bool wmma,
     AssignError(error_msg, "trellis experts need TQ2_T gate, up and down");
     return false;
   }
+  if (gate.stream != nullptr &&
+      gate.expert_stride_bytes != up.expert_stride_bytes) {
+    AssignError(error_msg, "streamed gate and up experts differ in stride");
+    return false;
+  }
+  // Residency comes first: an unmapped streamed expert faults rather than
+  // reads zeros, and which experts this batch needs is only knowable after
+  // the router has run, so the ids come back to the host here. Draining the
+  // stream also means an eviction cannot drop a page an earlier layer's work
+  // still reads. The batch then holds every expert it named — prefill reaches
+  // most of a tensor at once, and evicting to make room would drop one the
+  // launch is about to read — and gives the surplus back after the launches.
+  const std::array<StreamedExperts*, 3> streams = {gate.stream, up.stream,
+                                                   down.stream};
+  const bool streaming =
+      streams[0] != nullptr || streams[1] != nullptr || streams[2] != nullptr;
+  bool batch_open = false;
+  const auto end_batch = [&]() {
+    if (!batch_open) {
+      return true;
+    }
+    batch_open = false;
+    bool drained = true;
+    for (StreamedExperts* stream : streams) {
+      if (stream != nullptr && !stream->EndBatch(stream_, error_msg)) {
+        drained = false;
+      }
+    }
+    return drained;
+  };
+  const auto ensure = [&](StreamedExperts* stream, const char* what) {
+    if (stream == nullptr) {
+      return true;
+    }
+    std::fill(expert_seen_.begin(), expert_seen_.end(), 0);
+    for (std::uint32_t i = 0; i < slots; ++i) {
+      const std::int32_t id = host_ids_[i];
+      if (id < 0 || expert_seen_[static_cast<std::size_t>(id)] != 0) {
+        continue;
+      }
+      expert_seen_[static_cast<std::size_t>(id)] = 1;
+      if (!stream->Ensure(static_cast<std::size_t>(id), stream_, error_msg)) {
+        AssignError(error_msg, std::string(what) + " expert " +
+                                   std::to_string(id) +
+                                   " could not be loaded: " +
+                                   (error_msg != nullptr ? *error_msg : ""));
+        return false;
+      }
+    }
+    return true;
+  };
+  if (streaming) {
+    for (StreamedExperts* stream : streams) {
+      if (stream != nullptr) {
+        stream->BeginBatch();
+      }
+    }
+    batch_open = true;
+    host_ids_.resize(slots);
+    if (!Check(hipMemcpyAsync(host_ids_.data(), s_.ids,
+                              slots * sizeof(std::int32_t),
+                              hipMemcpyDeviceToHost, stream_),
+               "expert id readback", error_msg) ||
+        !Check(hipStreamSynchronize(stream_), "expert id drain", error_msg)) {
+      (void)end_batch();
+      return false;
+    }
+    if (!ensure(streams[0], "gate") || !ensure(streams[1], "up") ||
+        !ensure(streams[2], "down")) {
+      (void)end_batch();
+      return false;
+    }
+  }
   if (!wmma) {
     // Vector rows rotate their input in LDS: the SwiGLU rows land in
     // s_.gate_e and the down projection in s_.down_e, as for other formats.
-    if (!TrellisGatedVec(gate.data, up.data, x, gate.hadamard, codebook, s_.ids,
-                         s_.gate_e, c.expert_ff, c.hidden_size, n_tokens, used,
-                         stream_) ||
-        !TrellisDownVec(down.data, s_.gate_e, down.hadamard, codebook, s_.ids,
-                        s_.down_e, c.hidden_size, c.expert_ff, n_tokens, used,
-                        stream_)) {
+    const bool launched =
+        TrellisGatedVec(gate.data, up.data, x, gate.hadamard, codebook, s_.ids,
+                        s_.gate_e, c.expert_ff, c.hidden_size, n_tokens, used,
+                        stream_, gate.expert_stride_bytes) &&
+        TrellisDownVec(down.data, s_.gate_e, down.hadamard, codebook, s_.ids,
+                       s_.down_e, c.hidden_size, c.expert_ff, n_tokens, used,
+                       stream_, down.expert_stride_bytes);
+    if (!launched) {
       AssignError(error_msg, "trellis expert vector projection failed");
-      return false;
     }
-    return true;
+    return launched && end_batch();
   }
   RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
                 s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
@@ -3645,29 +3722,29 @@ bool Executor::TrellisExperts(const DeviceLayer& l, const float* x, bool wmma,
   const std::uint32_t n_tiles = routed_n_tiles_;
   const std::uint32_t tile_rows = routed_tile_rows_;
   auto* up_half = reinterpret_cast<__half*>(s_.up_e);
-  if (!RoutedF16Gemm(gate.data, WeightType::kTQ2_T, s_.x_rot_half,
-                     s_.routed_tiles, n_tiles, tile_rows, s_.routed_bounds,
-                     s_.rows_token, s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                     c.expert_ff, c.hidden_size, stream_, codebook) ||
-      !RoutedF16Gemm(up.data, WeightType::kTQ2_T, s_.x_rot_half,
-                     s_.routed_tiles, n_tiles, tile_rows, s_.routed_bounds,
-                     s_.rows_token, s_.rows_slot, s_.gate_e, nullptr, up_half,
-                     c.expert_ff, c.hidden_size, stream_, codebook)) {
-    AssignError(error_msg, "trellis routed gate/up GEMM failed");
-    return false;
+  bool launched =
+      RoutedF16Gemm(gate.data, WeightType::kTQ2_T, s_.x_rot_half,
+                    s_.routed_tiles, n_tiles, tile_rows, s_.routed_bounds,
+                    s_.rows_token, s_.rows_slot, nullptr, s_.gate_e, nullptr,
+                    c.expert_ff, c.hidden_size, stream_, codebook,
+                    gate.expert_stride_bytes) &&
+      RoutedF16Gemm(up.data, WeightType::kTQ2_T, s_.x_rot_half, s_.routed_tiles,
+                    n_tiles, tile_rows, s_.routed_bounds, s_.rows_token,
+                    s_.rows_slot, s_.gate_e, nullptr, up_half, c.expert_ff,
+                    c.hidden_size, stream_, codebook, up.expert_stride_bytes);
+  if (launched) {
+    TrellisRotateRows(nullptr, up_half, up_half, down.hadamard, slots,
+                      c.expert_ff, stream_);
+    launched = RoutedF16Gemm(
+        down.data, WeightType::kTQ2_T, up_half, s_.routed_tiles, n_tiles,
+        tile_rows, s_.routed_bounds, s_.rows_slot, s_.rows_slot, nullptr,
+        nullptr, reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+        c.expert_ff, stream_, codebook, down.expert_stride_bytes);
   }
-  TrellisRotateRows(nullptr, up_half, up_half, down.hadamard, slots,
-                    c.expert_ff, stream_);
-  if (!RoutedF16Gemm(down.data, WeightType::kTQ2_T, up_half, s_.routed_tiles,
-                     n_tiles, tile_rows, s_.routed_bounds, s_.rows_slot,
-                     s_.rows_slot, nullptr, nullptr,
-                     reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                     c.expert_ff, stream_, codebook)) {
-    AssignError(error_msg, "trellis routed down GEMM failed");
-    return false;
+  if (!launched) {
+    AssignError(error_msg, "trellis routed GEMM failed");
   }
-  return true;
-
+  return launched && end_batch();
 }
 
 bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
@@ -3739,6 +3816,12 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& body, std::string* error_msg,
                    bool synchronize) const {
+  // Streaming decides which experts are resident from the host after the
+  // router runs, so a recorded launch cannot be replayed against a cache that
+  // has since evicted what it reads.
+  if (graph && model_->expert_streaming()) {
+    graph = false;
+  }
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {

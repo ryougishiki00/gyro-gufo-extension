@@ -200,11 +200,15 @@ __launch_bounds__(kBlockThreads) __global__
                                const std::uint32_t* __restrict__ codebook,
                                const std::int32_t* __restrict__ ids,
                                float* __restrict__ out, std::uint32_t m,
-                               std::uint32_t tokens, std::uint32_t used) {
+                               std::uint32_t tokens, std::uint32_t used,
+                               std::size_t expert_stride) {
   static_assert(K % 512 == 0 && kRowsPerWave % 2 == 0);
   constexpr int kUnits = K / 512;
   constexpr int kBlocks = K / kTrellisBlock;
   constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  const std::size_t stride = expert_stride != 0
+                                 ? expert_stride
+                                 : static_cast<std::size_t>(m) * kRowBytes;
   __shared__ __attribute__((aligned(16))) std::uint32_t lut[2048];
   __shared__ __attribute__((aligned(16))) __half xh[G][K];
   __shared__ Group<G> group;
@@ -254,8 +258,7 @@ __launch_bounds__(kBlockThreads) __global__
 
   const int lane_group = lane >> 3;
   const int l = lane & 7;
-  const std::size_t expert_offset =
-      static_cast<std::size_t>(expert) * m * kRowBytes;
+  const std::size_t expert_offset = static_cast<std::size_t>(expert) * stride;
   for (bool first = true;; first = false) {
     if constexpr (G > 1) {
       if (!first) {
@@ -415,10 +418,13 @@ __launch_bounds__(kBlockThreads) __global__
                               const std::uint32_t* __restrict__ codebook,
                               const std::int32_t* __restrict__ ids,
                               float* __restrict__ out, std::uint32_t m,
-                              std::uint32_t slots) {
+                              std::uint32_t slots, std::size_t expert_stride) {
   static_assert(K % kTrellisBlock == 0 && kRowsPerWave % 8 == 0);
   constexpr int kBlocks = K / kTrellisBlock;
   constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  const std::size_t stride = expert_stride != 0
+                                 ? expert_stride
+                                 : static_cast<std::size_t>(m) * kRowBytes;
   __shared__ __attribute__((aligned(16))) std::uint32_t lut[2048];
   __shared__ __attribute__((aligned(16))) __half xh[G][K];
   __shared__ Group<G> group;
@@ -463,8 +469,7 @@ __launch_bounds__(kBlockThreads) __global__
 
   const int lane_group = lane >> 3;
   const int l = lane & 7;
-  const std::uint8_t* base =
-      w + static_cast<std::size_t>(expert) * m * kRowBytes;
+  const std::uint8_t* base = w + static_cast<std::size_t>(expert) * stride;
   for (bool first = true;; first = false) {
     if constexpr (G > 1) {
       if (!first) {
@@ -651,7 +656,7 @@ bool TrellisGatedVec(const void* gate, const void* up, const float* x,
                      const float* signs, const std::uint32_t* codebook,
                      const std::int32_t* ids, float* out, std::uint32_t m,
                      std::uint32_t k, std::uint32_t tokens, std::uint32_t used,
-                     hipStream_t stream) {
+                     hipStream_t stream, std::size_t expert_stride) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
   if (codebook == nullptr || k != 2560 || m % kRows != 0 || tokens == 0 ||
@@ -663,7 +668,7 @@ bool TrellisGatedVec(const void* gate, const void* up, const float* x,
     hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
                        static_cast<const std::uint8_t*>(gate),
                        static_cast<const std::uint8_t*>(up), x, signs, codebook,
-                       ids, out, m, tokens, used);
+                       ids, out, m, tokens, used, expert_stride);
   };
   switch (GroupRows(tokens, 4)) {
     case 1:
@@ -683,7 +688,7 @@ bool TrellisDownVec(const void* w, const float* x, const float* signs,
                     const std::uint32_t* codebook, const std::int32_t* ids,
                     float* out, std::uint32_t m, std::uint32_t k,
                     std::uint32_t tokens, std::uint32_t used,
-                    hipStream_t stream) {
+                    hipStream_t stream, std::size_t expert_stride) {
   constexpr int kRowsPerWave = 16;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
   if (codebook == nullptr || k != 640 || m % kRows != 0 || tokens == 0 ||
@@ -695,7 +700,7 @@ bool TrellisDownVec(const void* w, const float* x, const float* signs,
   const auto launch = [&](auto kernel) {
     hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
                        static_cast<const std::uint8_t*>(w), x, signs, codebook,
-                       ids, out, m, slots);
+                       ids, out, m, slots, expert_stride);
   };
   switch (GroupRows(tokens, 8)) {
     case 1:

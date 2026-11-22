@@ -60,8 +60,36 @@ struct Uploader {
   std::uint64_t requested{0};
   /// Device copies of the host Gyro sign vectors, as (host, device) pairs.
   std::span<const std::pair<const std::int8_t*, const float*>> signs;
+  /// Routed expert tensors held as disk-backed caches instead of uploads, as
+  /// (tensor name, cache) pairs. A tensor absent from this list uploads.
+  std::span<const std::pair<std::string_view, StreamedExperts*>> streams;
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
+
+  /// The device view of a streamed tensor: the cache's stable base address,
+  /// the padded per-expert stride it slots at, and the cache itself so the
+  /// executor can back an expert before a launch reads it. Nothing is
+  /// allocated or uploaded here; the cache's budget is counted once for the
+  /// whole model.
+  DeviceTensor Streamed(const TensorRef& t, StreamedExperts* cache) {
+    DeviceTensor d;
+    d.data = cache->base();
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    d.expert_stride_bytes = cache->stride_bytes();
+    d.stream = cache;
+    for (const auto& [host, device] : signs) {
+      if (t.hadamard_signs != nullptr && t.hadamard_signs == host) {
+        d.hadamard = device;
+      }
+    }
+    if (t.hadamard_signs != nullptr && d.hadamard == nullptr) {
+      Fail("no device sign vector for " + std::string(t.name));
+    }
+    return d;
+  }
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
@@ -82,6 +110,11 @@ struct Uploader {
     DeviceTensor d;
     if (t.empty() || !ok) {
       return d;
+    }
+    for (const auto& [name, cache] : streams) {
+      if (name == t.name) {
+        return Streamed(t, cache);
+      }
     }
     const std::size_t size = t.SizeBytes();
     void* ptr = nullptr;
@@ -429,6 +462,9 @@ DeviceModel::~DeviceModel() {
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
+  for (const auto file : expert_fds_) {
+    platform::CloseFile(file);
+  }
 }
 
 bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
@@ -485,7 +521,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg) {
+    std::string* error_msg, std::size_t expert_cache_bytes) {
   // The CPU reference also reads Q6_K, but the production embedding, dense
   // and routed kernels do not. Reject it before allocating device weights.
   const auto supported = [&](const TensorRef& t) {
@@ -567,6 +603,83 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (!stager) {
     return nullptr;
   }
+  // Streamed routed experts reserve their slots in device address space and
+  // keep nothing resident until the router names an expert. The budget splits
+  // evenly, since every routed tensor holds the same experts of the same
+  // encoded size; a tensor whose share cannot hold at least one expert is a
+  // configuration error rather than a silent upload.
+  std::vector<std::pair<std::string_view, StreamedExperts*>> streams;
+  if (expert_cache_bytes != 0) {
+    const std::size_t trunk_shards = regions.size();
+    std::vector<std::pair<const TensorRef*, std::size_t>> targets;
+    const auto collect = [&](const LayerWeights& l, std::size_t base) {
+      for (const auto* t :
+           {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
+        if (t->type == gyro::kTQ2T && !t->empty()) {
+          targets.emplace_back(t, base + t->shard);
+        }
+      }
+    };
+    for (const auto& l : w.layers) {
+      collect(l, 0);
+    }
+    if (mtp != nullptr) {
+      collect(mtp->block, trunk_shards);
+    }
+    if (targets.empty()) {
+      if (error_msg != nullptr) {
+        *error_msg =
+            "expert streaming needs TQ2_T routed experts; this artifact has "
+            "none to stream";
+      }
+      return nullptr;
+    }
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) {
+      if (error_msg != nullptr) {
+        *error_msg = "no HIP device for expert streaming";
+      }
+      return nullptr;
+    }
+    m->expert_fds_.reserve(shards.size());
+    for (const auto& shard : shards) {
+      bool direct = false;
+      const auto fd =
+          platform::ReopenRandomReadFile(shard.file_descriptor, direct);
+      if (!platform::FileValid(fd)) {
+        if (error_msg != nullptr) {
+          *error_msg = "no direct-read descriptor for expert streaming";
+        }
+        return nullptr;
+      }
+      m->expert_fds_.push_back(fd);
+    }
+    const std::size_t per_tensor = expert_cache_bytes / targets.size();
+    m->streamed_.reserve(targets.size());
+    for (const auto& [tensor, shard_index] : targets) {
+      StreamedExperts::Source source;
+      source.fd = static_cast<int>(m->expert_fds_[shard_index]);
+      source.offset = tensor->file_offset;
+      source.expert_bytes = tensor->SizeBytes() / tensor->experts;
+      source.n_experts = static_cast<std::size_t>(tensor->experts);
+      std::string stream_error;
+      auto cache = StreamedExperts::Open(source, per_tensor, device,
+                                          &stream_error);
+      if (cache == nullptr) {
+        if (error_msg != nullptr) {
+          *error_msg = "expert streaming refused for " +
+                       std::string(tensor->name) + ": " + stream_error;
+        }
+        return nullptr;
+      }
+      m->expert_cache_bytes_ += cache->capacity() * cache->stride_bytes();
+      streams.emplace_back(tensor->name, cache.get());
+      m->streamed_.push_back(std::move(cache));
+    }
+    // The caches grow into this ceiling as experts are hit, so admission
+    // charges it up front like any other resident weight.
+    m->bytes_ += m->expert_cache_bytes_;
+  }
   // Measure first: the placement is decided once, from the bytes this walk
   // will request of the device heap.
   std::uint64_t measured = 0;
@@ -579,6 +692,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     Uploader measure{*stager, nullptr,       conversions, allocations,
                      bytes,   max_half_cols, max_q8_cols, error_msg};
     measure.signs = signs;
+    measure.streams = streams;
     (void)measure.Model(w, mtp, shard_count);
     if (!measure.ok) {
       return nullptr;
@@ -590,6 +704,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   Uploader up{*stager,   &weights,          conversions,     m->allocations_,
               m->bytes_, m->max_half_cols_, m->max_q8_cols_, error_msg};
   up.signs = signs;
+  up.streams = streams;
   Uploaded uploaded = up.Model(w, mtp, shard_count);
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;
