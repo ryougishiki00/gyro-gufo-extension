@@ -310,6 +310,15 @@ if(ENGINE_ENABLE_HIP)
   target_link_libraries(flash_next_gyro_snapshot_test PRIVATE
     flash_next_gyro_test_hip ${CMAKE_DL_LIBS})
 
+  # Real-artifact Q8_0 prefill check: quantized and F16 caches must choose the
+  # same tokens on a Gyro-M prompt that crosses the lazy commit window.
+  add_executable(flash_next_gyro_q8_prefill_test EXCLUDE_FROM_ALL
+    "${GUFO_EXTENSION_BUILD_ROOT}/tests/q8_prefill_test.cpp")
+  target_include_directories(flash_next_gyro_q8_prefill_test BEFORE PRIVATE
+    "${GUFO_EXTENSION_BUILD_ROOT}")
+  target_link_libraries(flash_next_gyro_q8_prefill_test PRIVATE
+    flash_next_gyro_test_hip)
+
   # Benches and diagnostic probes are built explicitly so routine iterations
   # stay focused.
   foreach(bench IN ITEMS dense_gemm_bench hc_mix_bench attn_bench
