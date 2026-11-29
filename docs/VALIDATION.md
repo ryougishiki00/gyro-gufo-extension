@@ -69,3 +69,10 @@ therefore uses F16 KV, resident experts and `mmproj-BF16.gguf`; the older
 copied-engine build's `--cache-type-k` and `--expert-cache-bytes` remain only
 in that local live lane. MTP is the separate Q8_0 draft artifact, with Gufo
 owning drafting (`mtp`, 7 max / 1 min draft tokens).
+
+## Independent verification
+
+The release was rechecked before publication: `ctest --test-dir
+build/gpu-test -R flash_next_gyro` with `FLASH_NEXT_GYRO_MODEL` set reported
+3/3 passing; a second serve on port 5920 returned `GYRO THIN VERIFIED`
+(`finish_reason=stop`, 27/34 drafts accepted) with no HIP or loader errors.
