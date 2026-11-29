@@ -1,101 +1,66 @@
-# Qwen3.8 Flash-Next Gyro-M extension
+# Qwen3.8 Flash-Next Gyro-M (thin community extension)
 
-Agention **Gyro** trellis-quantized Flash-Next (`TQ2_T` routed experts) as a
-Gufo community extension for AMD Strix Halo (`gfx1151`).
+This extension serves the Agention `Qwen3.8-Flash-Next-Gyro-M-TQ2_0` artifact
+through **Gufo's shared Flash-Next runtime**. It is deliberately thin: it owns
+only the pieces that are specific to the Gyro trellis format.
 
-Maintainer: [`smpurkis`](https://github.com/smpurkis).
+## What this extension contributes
 
-## What it serves
+* `WeightSource` — opens the Gyro GGUF (with core's unsized tensors allowed),
+  binds Gufo's public `ModelWeights` with a modified `Get()` that accepts
+  `TQ2_T` (GGML id 144) for the three routed-expert tensors of every layer,
+  and uploads those tensors from the mapped shards. A per-tensor
+  `format_state` carries the `prism.hadamard.*` sign pointer to the stages.
+* `Stages` — overrides only `Linear` and `LinearGroup` for the routed experts
+  (and uses the runner's scratch for the codebook and sign vectors). Gufo's
+  default stages still run the dense projections, attention, gated DeltaNet,
+  shared expert, SwiGLU and MoE epilogue, and own all pass scheduling.
+* Trellis kernels — `gyro/rocm/trellis.hip.cpp`, including the block-Hadamard
+  rotation of the activation rows. The vendored `gyro/tq_ref.*` is the
+  normative byte-level format definition and the test oracle.
 
-| artifact | provider | notes |
-| --- | --- | --- |
-| `Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf` | `flash-next-gyro-m` | 48 blocks, 512 routed experts (10 active), 262,144 native context, trellised experts + Q8_0 trunk |
-| `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` | `flash-next-gyro-m` (`--mtp-model`) | MTP drafter, up to 7 draft tokens |
-| `mmproj-BF16.gguf` | `flash-next-gyro-m` (`--mmproj`) | Qwen3VL vision projector |
+The MTP draft is the separate shared `Q8_0` artifact (`mtp-Qwen3.8-Flash-Next-
+shared-Q8_0.gguf`); Gufo owns drafting with `mtp` / 7 draft tokens / 1 minimum.
+The tokenizer, chat template, n-gram table and vision encoder are Gufo's.
 
-The provider's probe accepts **only** artifacts whose routed experts are all
-`TQ2_T` rows, so it installs beside the official `flash-next-q4` extension and
-never claims a `UD-Q4_K_XL` file. It uses its own artifact key
-(`gguf:qwen4exp-gyro`) and its own namespaces, so a module build cannot bind to
-the official extension's kernels.
+## What this release does **not** preserve
 
-## Memory
+The older copied-engine build in the local live lane had extra options that
+the shared runtime cannot express:
 
-Measured from the GGUF tensor lists with Gufo's own block sizes:
+* **No q8 KV cache option.** The shared Flash-Next executor uses F16 KV;
+  `--cache-type-k` is not accepted here.
+* **No expert streaming.** The routed experts are resident. `--expert-cache-
+  bytes` is not accepted here.
+* **No F16 mmproj sidecar.** Gufo's vision encoder requires BF16 weights; use
+  `mmproj-BF16.gguf`. The model's BF16 projector works; a nearby F16-only
+  projector file is not a substitute.
 
-| part | bytes | resident on device |
-| --- | ---: | --- |
-| routed experts (TQ2_T, 128 weights per 34-byte block) | 29.88 GiB | yes |
-| trunk (hyper-connections, QSA attention, GDN, indexer, routers) | 3.64 GiB | yes |
-| embeddings + output head (Q8_0) | 1.45 GiB | yes |
-| `per_layer_token_embd.weight` n-gram table (Q8_0, 320,001,536 rows x 160) | 50.66 GiB | **no** — read from disk with a 128 MiB row cache |
-| **file total** | **85.65 GiB** | ~35 GiB resident |
+These are not regressions of the community release: they are capabilities the
+older private engine had, which the shared Gufo runtime does not expose.
 
-For comparison, `unsloth/Qwen3.8-Flash-Next-GGUF` `UD-IQ2_XS` is 70.62 GiB on
-disk (75.8 GB) but keeps ~43.8 GiB resident, because its n-gram table is
-IQ4_NL (26.82 GiB) instead of Q8_0. Gyro-M has the larger file and the smaller
-resident footprint.
+## Build / serve
 
-## Install
+Configure Gufo with this directory as an extension source, then serve with
+the Gyro GGUF, the Q8_0 MTP draft and the BF16 projector:
 
-Requires Gufo with extension API `>= 0.3.35` (validated against Gufo `main`
-at `029a1569`) built with the HIP backend for `gfx1151`.
-
-The Gyro-M artifact stores `split.count = 0`, which Gufo's reader rejects
-before a provider is probed. Loading it therefore also needs the reader fix in
-[gufo-org/gufo#1313](https://github.com/gufo-org/gufo/pull/1313) (treat 0 as a
-single file). Once that lands, no other core change is required.
-
-The vision sidecar can be Unsloth's `mmproj-BF16.gguf` (what Gufo's Qwen vision
-stack expects) or Agention's `mmproj-F16.gguf`, which this extension also binds.
-
-```sh
-# as a module into an installed Gufo
-gufo extension install flash_next_gyro
-# or, before it is in the reviewed catalogue:
-gufo extension install https://github.com/smpurkis/gyro-gufo-extension@<sha> --yes
-
-# or compiled into your own build
-cmake --preset release -DGUFO_EXTENSION_DIRS=/absolute/path/to/gyro-gufo-extension
-cmake --build --preset release --parallel
 ```
-
-Serve it:
-
-```sh
-gufo serve --port 5909 --sessions 2 --context 524288 --enable-yarn \
+gufo serve \
   --model Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf \
+  --mtp-model mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
   --mmproj mmproj-BF16.gguf \
-  --served-model-name Qwen3.8-Flash-Next-Gyro-M \
-  --cache-ram-bytes 8589934592 \
-  --speculative mtp --mtp-model mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf -d 7
+  --port 5919
 ```
 
-## Contents
+The provider id is `flash-next-gyro-m` and the GGUF key is
+`gguf:qwen4exp-gyro` (distinct from the built-in `gguf:qwen4exp`).
 
-```
-model/          Flash-Next engine, executor, batched MTP, weights, n-gram table
-model/gyro/     vendored Gyro TQ2_T decoder (Agention, Apache-2.0)
-model/kernels/  ROCm kernels, including trellis.hip.cpp and the vendored mmq tier
-family/         Qwen tokenizer, chat template, HIP kernels, vision encoder
-tests/          operator and contract tests, run through ctest as flash_next_gyro.*
-```
+## Tests
 
-Everything is in `gufo::models::flash_next_gyro`, not `gufo::models::qwen38_flash_next`.
+* `flash_next_gyro.codec` — vendored codec goldens and Hadamard round trip.
+* `flash_next_gyro.trellis_ops` — GPU trellis gate/up and down vs. the scalar
+  reference decoder.
+* `flash_next_gyro.probe` — real-artifact probe and trunk binding; skipped
+  unless `FLASH_NEXT_GYRO_MODEL` names the GGUF.
 
-## Verification
-
-```sh
-ctest --test-dir build/gpu-test -R flash_next_gyro           # host + GPU operators
-QWEN38_FLASH_NEXT_GYRO_MODEL=/path/to/Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf \
-  ctest --test-dir build/gpu-test -R flash_next_gyro.gyro_artifact
-```
-
-Measured serving numbers, the coexistence check and the reader option this
-extension needs are in [`docs/VALIDATION.md`](docs/VALIDATION.md).
-
-## Licenses
-
-Gufo sources: MIT (`LICENSES/gufo.txt`). Gyro reference decoder: Apache-2.0,
-AgentionAI (`licenses/gyro.txt`, `model/gyro/NOTICE`). Model weights have their
-own licenses (Qwen Community License 1.0) and are not distributed here.
+See `docs/VALIDATION.md` for the recorded build, test and serve evidence.

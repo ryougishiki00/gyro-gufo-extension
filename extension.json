@@ -2,10 +2,12 @@
   "schema": 1,
   "name": "flash_next_gyro",
   "version": "0.1.0",
-  "api_version": ">= 0.3.35",
+  "api_version": ">= 0.3.46",
   "entry": "flash_next_gyro_register",
   "registration_target": "gufo_flash_next_gyro",
-  "depends": [],
+  "depends": [
+    "qwen38_flash_next"
+  ],
   "platforms": [
     "linux"
   ],
@@ -100,87 +102,60 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_flash_next_gyro_codec_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_flash_next_gyro_trellis_ops_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_flash_next_gyro_probe_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
     }
   },
-  "production_paths": {
-    "include": [
-      "**/*.c",
-      "**/*.cpp",
-      "**/*.h",
-      "**/*.hpp",
-      "**/*.hip",
-      "extension.*"
-    ],
-    "exclude": [
-      "tests/",
-      "docs/"
-    ]
-  },
   "licenses": [
-    "licenses/gyro.txt"
+    "licenses/gyro.txt",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "vendored_paths": [
-    "model/gyro/",
-    "model/kernels/rocm/mmq/",
-    "vendored/"
+    "gyro/"
   ],
   "docs": {
     "title": "Qwen3.8 Flash-Next Gyro-M",
-    "inputs": "Gyro-M TQ2_T GGUF; text and images",
+    "inputs": "Gyro-M TQ2_T GGUF; text and images (BF16 mmproj)",
     "guide": "README.md"
   },
   "tests": [
     {
-      "target": "flash_next_gyro_probe_test",
-      "ctest": "flash_next_gyro\\.probe",
+      "target": "gufo_flash_next_gyro_codec_test",
+      "ctest": "flash_next_gyro\\.codec",
       "check_pr": true,
       "windows_build": false
     },
     {
-      "target": "flash_next_gyro_config_test",
-      "ctest": "flash_next_gyro\\.config",
-      "check_pr": true,
-      "windows_build": false
-    },
-    {
-      "target": "flash_next_gyro_continuation_layout_test",
-      "ctest": "flash_next_gyro\\.continuation_layout",
-      "check_pr": true,
-      "windows_build": false
-    },
-    {
-      "target": "flash_next_gyro_runner_options_test",
-      "ctest": "flash_next_gyro\\.runner_options",
-      "check_pr": true,
-      "windows_build": false
-    },
-    {
-      "target": "flash_next_gyro_ngram_test",
-      "ctest": "flash_next_gyro\\.ngram",
-      "check_pr": true,
-      "windows_build": false
-    },
-    {
-      "target": "flash_next_gyro_rope_scaling_test",
-      "ctest": "flash_next_gyro\\.rope_scaling",
-      "check_pr": true,
-      "windows_build": false
-    },
-    {
-      "target": "flash_next_gyro_trellis_ops_test",
+      "target": "gufo_flash_next_gyro_trellis_ops_test",
       "ctest": "flash_next_gyro\\.trellis_ops",
       "check_pr": true,
       "windows_build": false
     },
     {
-      "target": "flash_next_gyro_gyro_artifact_test",
-      "ctest": "flash_next_gyro\\.gyro_artifact",
+      "target": "gufo_flash_next_gyro_probe_test",
+      "ctest": "flash_next_gyro\\.probe",
       "check_pr": true,
       "windows_build": false
     }
   ],
   "test_labels": [
     "flash_next_gyro"
-  ],
-  "fixtures": "tests/fixtures/"
+  ]
 }
