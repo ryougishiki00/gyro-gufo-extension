@@ -18,7 +18,7 @@ namespace {
 
 using trellis::Half2;
 
-constexpr int kWaves = 8;
+constexpr int kWaves = 16;
 constexpr int kBlockThreads = kWaves * 32;
 
 /// One row's code bytes for this lane: the F16 scale of block `b` and bytes
