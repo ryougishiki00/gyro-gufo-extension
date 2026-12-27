@@ -859,7 +859,10 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
   const int rg = wave & 3;
   const int ct = wave >> 2;
   const std::uint32_t row_base = blockIdx.x * 128;
-  const std::uint32_t* lut = codebook;
+  __shared__ __attribute__((aligned(16))) std::uint32_t s_lut[2048];
+  trellis::LoadCodebook(s_lut, codebook, tid, 256);
+  __syncthreads();
+  const std::uint32_t* lut = s_lut;
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
   for (std::uint32_t t0 = 0; t0 < total; t0 += 64) {
     v8f acc[2][2];
@@ -1005,7 +1008,10 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
   const int rg = wave & 3;
   const int ct = wave >> 2;
   const std::uint32_t row_base = blockIdx.x * 128;
-  const std::uint32_t* lut = codebook;
+  __shared__ __attribute__((aligned(16))) std::uint32_t s_lut[2048];
+  trellis::LoadCodebook(s_lut, codebook, tid, 256);
+  __syncthreads();
+  const std::uint32_t* lut = s_lut;
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
   for (std::uint32_t t0 = 0; t0 < total; t0 += 64) {
     v8f acc[2][2];
