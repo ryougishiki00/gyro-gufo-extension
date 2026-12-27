@@ -289,8 +289,13 @@ int main() {
         throw std::runtime_error("WMMA output error too large");
     }
   }
+  double wm_vec_max = 0.0;
+  for (std::size_t i = 0; i < gate_wm.size(); ++i) {
+    wm_vec_max = std::max(wm_vec_max, std::fabs(gwm[i] - gb[i]));
+    wm_vec_max = std::max(wm_vec_max, std::fabs(uwm[i] - ub[i]));
+  }
   std::cout << "WMMA max abs error " << wm_max_abs << " normalized "
-            << wm_max_norm << "\n";
+            << wm_max_norm << " vs vector " << wm_vec_max << "\n";
 
   if (!q::TrellisDownVecBucketed(
           down_d, act_d, sf_d, cb_d, sorted_d, offsets_d, kExperts, down_b_d,
