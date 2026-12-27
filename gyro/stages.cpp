@@ -38,6 +38,10 @@ constexpr std::uint32_t kMaxGroupSlots = 512;
 /// executor-owned scratch (attached once, never allocated in a stage).
 struct Layout {
   std::size_t codebook{0};
+  std::size_t offsets{0};
+  std::size_t sorted{0};
+  std::uint32_t num_experts{0};
+  std::uint32_t max_slots{0};
   struct Signs {
     const float* host{nullptr};
     std::uint32_t width{0};
@@ -51,6 +55,7 @@ struct Layout {
 Layout Plan(const fn::Limits& limits) {
   Layout p;
   const auto see = [&](const Tensor& t) {
+    p.num_experts = std::max(p.num_experts, t.experts());
     const TqFormat* format = FormatOf(t.format_state());
     if (format == nullptr)
       return;
@@ -82,6 +87,13 @@ Layout Plan(const fn::Limits& limits) {
     at = (at + static_cast<std::size_t>(s.width) * sizeof(float) + 255) / 256 *
          256;
   }
+  p.max_slots = std::max<std::uint32_t>(1, limits.max_batch) * 32;
+  p.offsets = at;
+  at = (at + (static_cast<std::size_t>(p.num_experts) + 1) * sizeof(std::int32_t) +
+              255) / 256 * 256;
+  p.sorted = at;
+  at = (at + static_cast<std::size_t>(p.max_slots) * sizeof(std::int32_t) + 255) /
+           256 * 256;
   p.total = at;
   return p;
 }
@@ -103,6 +115,10 @@ public:
     }
     auto* base = static_cast<std::uint8_t*>(a.scratch);
     codebook_ = reinterpret_cast<const std::uint32_t*>(base + layout.codebook);
+    offsets_ = reinterpret_cast<std::int32_t*>(base + layout.offsets);
+    sorted_ = reinterpret_cast<std::int32_t*>(base + layout.sorted);
+    num_experts_ = layout.num_experts;
+    max_slots_ = layout.max_slots;
     device_signs_.clear();
     for (const auto& s : layout.signs) {
       auto* device = reinterpret_cast<float*>(base + s.at);
@@ -180,6 +196,25 @@ private:
     const float* signs = Signs(format);
     if (format->signs != nullptr && signs == nullptr)
       return Fail(ctx, "Gyro gate signs were not attached");
+    const std::uint64_t slot_count =
+        static_cast<std::uint64_t>(in.rows) * used;
+    if (slot_count > kMaxGroupSlots && num_experts_ != 0 &&
+        slot_count <= max_slots_) {
+      if (!rocm::TrellisBucket(in.ids, static_cast<std::uint32_t>(slot_count),
+                               num_experts_, offsets_, sorted_, max_slots_,
+                               ctx.stream))
+        return Fail(ctx, "Gyro prefill bucket failed");
+      if (!rocm::TrellisGatedProjBucketed(
+              gate.data(), up.data(), in.x, signs, codebook_, sorted_, offsets_,
+              num_experts_, jobs[0].out, jobs[1].out, m, k, in.rows, used,
+              ctx.stream))
+        return Fail(ctx, "Gyro prefill gate/up projection failed");
+      rocm::TrellisZeroInvalidRows(in.ids,
+                                   static_cast<std::uint32_t>(slot_count),
+                                   num_experts_, jobs[0].out, jobs[1].out, m,
+                                   ctx.stream);
+      return true;
+    }
     for (std::uint32_t at = 0; at < in.rows; at += chunk) {
       const std::uint32_t rows = std::min(chunk, in.rows - at);
       const std::size_t slot_offset = static_cast<std::size_t>(at) * used * m;
@@ -201,6 +236,19 @@ private:
     const float* signs = Signs(format);
     if (format->signs != nullptr && signs == nullptr)
       return Fail(ctx, "Gyro down signs were not attached");
+    if (in.rows > kMaxGroupSlots && num_experts_ != 0 &&
+        in.rows <= max_slots_) {
+      if (!rocm::TrellisBucket(in.ids, in.rows, num_experts_, offsets_, sorted_,
+                               max_slots_, ctx.stream))
+        return Fail(ctx, "Gyro prefill bucket failed");
+      if (!rocm::TrellisDownVecBucketed(w.data(), in.x, signs, codebook_,
+                                        sorted_, offsets_, num_experts_, out, m,
+                                        k, in.rows, ctx.stream))
+        return Fail(ctx, "Gyro prefill down projection failed");
+      rocm::TrellisZeroInvalidRows(in.ids, in.rows, num_experts_, out, nullptr,
+                                   m, ctx.stream);
+      return true;
+    }
     for (std::uint32_t at = 0; at < in.rows; at += kMaxGroupSlots) {
       const std::uint32_t rows = std::min(kMaxGroupSlots, in.rows - at);
       if (!rocm::TrellisDownVec(w.data(),
@@ -214,6 +262,10 @@ private:
   }
 
   const std::uint32_t* codebook_{nullptr};
+  std::int32_t* offsets_{nullptr};
+  std::int32_t* sorted_{nullptr};
+  std::uint32_t num_experts_{0};
+  std::uint32_t max_slots_{0};
   std::unordered_map<const float*, float*> device_signs_;
 };
 

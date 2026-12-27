@@ -639,6 +639,292 @@ __launch_bounds__(kBlockThreads) __global__
   dst[1] = __floats2half2_rn(v[2], v[3]);
 }
 
+/// Device-side counting sort of routed assignments by expert. One block owns
+/// the whole batch: counts and cursors live in LDS and `sorted` is written
+/// straight to the caller's scratch. Result order within a bucket is atomics
+/// order, which does not affect any output row.
+__launch_bounds__(512) __global__ void TrellisBucketKernel(
+    const std::int32_t* __restrict__ ids, std::uint32_t ids_count,
+    std::uint32_t num_experts, std::int32_t* __restrict__ offsets,
+    std::int32_t* __restrict__ sorted, std::uint32_t max_sorted) {
+  extern __shared__ std::uint32_t smem[];
+  std::uint32_t* counts = smem;
+  std::uint32_t* cursors = smem + num_experts;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t stride = blockDim.x;
+  for (std::uint32_t e = tid; e < num_experts; e += stride) {
+    counts[e] = 0;
+  }
+  __syncthreads();
+  for (std::uint32_t i = tid; i < ids_count; i += stride) {
+    const std::int32_t e = ids[i];
+    if (e >= 0 && static_cast<std::uint32_t>(e) < num_experts)
+      atomicAdd(&counts[e], 1U);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    std::uint32_t at = 0;
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+      offsets[e] = static_cast<std::int32_t>(at);
+      at += counts[e];
+      cursors[e] = 0;
+    }
+    offsets[num_experts] = static_cast<std::int32_t>(at);
+  }
+  __syncthreads();
+  if (ids_count > max_sorted)
+    return;
+  for (std::uint32_t i = tid; i < ids_count; i += stride) {
+    const std::int32_t e = ids[i];
+    if (e >= 0 && static_cast<std::uint32_t>(e) < num_experts) {
+      const std::uint32_t at =
+          static_cast<std::uint32_t>(offsets[e]) +
+          atomicAdd(&cursors[e], 1U);
+      sorted[at] = static_cast<std::int32_t>(i);
+    }
+  }
+}
+
+/// Gate/up over one expert's bucket: blockIdx.y is the expert, blockIdx.x is
+/// the row tile. The bucket is walked in G token-slot groups; every weight
+/// row is decoded once per group and dotted with all G rotated input rows.
+template<int K, int kRowsPerWave, int G>
+__launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
+    const std::uint8_t* __restrict__ gate,
+    const std::uint8_t* __restrict__ up, const float* __restrict__ x,
+    const float* __restrict__ signs,
+    const std::uint32_t* __restrict__ codebook,
+    const std::int32_t* __restrict__ sorted,
+    const std::int32_t* __restrict__ offsets,
+    float* __restrict__ gate_out, float* __restrict__ up_out,
+    std::uint32_t m, std::uint32_t used, std::size_t expert_stride) {
+  static_assert(K % 512 == 0 && kRowsPerWave % 2 == 0);
+  constexpr int kUnits = K / 512;
+  constexpr int kBlocks = K / kTrellisBlock;
+  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  const std::uint32_t expert = blockIdx.y;
+  const std::int32_t begin = offsets[expert];
+  const std::int32_t end = offsets[expert + 1];
+  if (begin >= end)
+    return;
+  const std::uint32_t total = static_cast<std::uint32_t>(end - begin);
+  const std::size_t stride =
+      expert_stride != 0 ? expert_stride
+                         : static_cast<std::size_t>(m) * kRowBytes;
+  __shared__ __attribute__((aligned(16))) std::uint32_t lut[2048];
+  __shared__ __attribute__((aligned(16))) __half xh[G][K];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const std::uint32_t row0 =
+      (blockIdx.x * kWaves + wave) * static_cast<std::uint32_t>(kRowsPerWave);
+  trellis::LoadCodebook(lut, codebook, tid, kBlockThreads);
+  const int lane_group = lane >> 3;
+  const int l = lane & 7;
+  const std::size_t expert_offset = static_cast<std::size_t>(expert) * stride;
+  for (std::uint32_t base = 0; base < total; base += G) {
+    if (base != 0)
+      __syncthreads();
+    const int n = min<int>(G, static_cast<int>(total - base));
+    for (int task = wave; task < n * kBlocks; task += kWaves) {
+      const int g = task / kBlocks;
+      const std::int32_t slot = sorted[begin + base + g];
+      const std::uint32_t token = static_cast<std::uint32_t>(slot) / used;
+      RotateBlockToLds(x + static_cast<std::size_t>(token) * K, signs,
+                       task % kBlocks, xh[g]);
+    }
+    __syncthreads();
+    for (int i = 0; i < kRowsPerWave; i += 2) {
+      float d[2][2][kUnits];
+      std::uint32_t w[2][2][kUnits];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const std::size_t offset =
+            expert_offset +
+            static_cast<std::size_t>(row0 + i + r) * kRowBytes;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const std::uint8_t* row = (p == 0 ? gate : up) + offset;
+#pragma unroll
+          for (int j = 0; j < kUnits; ++j) {
+            LoadLane(row, lane_group + 4 * j, l, d[r][p][j], w[r][p][j]);
+          }
+        }
+      }
+      float acc[G][2][2] = {};
+#pragma unroll
+      for (int j = 0; j < kUnits; ++j) {
+        Half2 wv[2][2][8];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+          for (int p = 0; p < 2; ++p) {
+            DecodeLane(w[r][p][j], lut, wv[r][p]);
+          }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+          if (g < n) {
+            Half2 xv[8];
+            LoadPairs(xh[g] + (lane_group + 4 * j) * kTrellisBlock + 16 * l,
+                      xv);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#pragma unroll
+              for (int p = 0; p < 2; ++p) {
+                acc[g][r][p] = __builtin_fmaf(d[r][p][j], Dot16(wv[r][p], xv),
+                                              acc[g][r][p]);
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int g = 0; g < G; ++g) {
+        if (g < n) {
+          float sums[2][2];
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+              sums[r][p] = SumLanes(acc[g][r][p], 32);
+            }
+          }
+          if (lane < 2) {
+            const float gv = sums[lane][0];
+            const float uv = sums[lane][1];
+            const std::size_t at =
+                static_cast<std::size_t>(sorted[begin + base + g]) * m +
+                row0 + i + lane;
+            gate_out[at] = std::isfinite(gv) ? gv : 0.0F;
+            up_out[at] = std::isfinite(uv) ? uv : 0.0F;
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Down over one expert's bucket: blockIdx.y is the expert, blockIdx.x is the
+/// row tile; a group of G independent slot rows shares each weight decode.
+template<int K, int kRowsPerWave, int G>
+__launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ x,
+    const float* __restrict__ signs,
+    const std::uint32_t* __restrict__ codebook,
+    const std::int32_t* __restrict__ sorted,
+    const std::int32_t* __restrict__ offsets, float* __restrict__ out,
+    std::uint32_t m, std::size_t expert_stride) {
+  static_assert(K % kTrellisBlock == 0 && kRowsPerWave % 8 == 0);
+  constexpr int kBlocks = K / kTrellisBlock;
+  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  const std::uint32_t expert = blockIdx.y;
+  const std::int32_t begin = offsets[expert];
+  const std::int32_t end = offsets[expert + 1];
+  if (begin >= end)
+    return;
+  const std::uint32_t total = static_cast<std::uint32_t>(end - begin);
+  const std::size_t stride =
+      expert_stride != 0 ? expert_stride
+                         : static_cast<std::size_t>(m) * kRowBytes;
+  __shared__ __attribute__((aligned(16))) std::uint32_t lut[2048];
+  __shared__ __attribute__((aligned(16))) __half xh[G][K];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const std::uint32_t row0 =
+      (blockIdx.x * kWaves + wave) * static_cast<std::uint32_t>(kRowsPerWave);
+  trellis::LoadCodebook(lut, codebook, tid, kBlockThreads);
+  const int lane_group = lane >> 3;
+  const int l = lane & 7;
+  const std::uint8_t* base = w + static_cast<std::size_t>(expert) * stride;
+  for (std::uint32_t pos = 0; pos < total; pos += G) {
+    if (pos != 0)
+      __syncthreads();
+    const int n = min<int>(G, static_cast<int>(total - pos));
+    for (int task = wave; task < n * kBlocks; task += kWaves) {
+      const int g = task / kBlocks;
+      const std::int32_t slot = sorted[begin + pos + g];
+      RotateBlockToLds(x + static_cast<std::size_t>(slot) * K, signs,
+                       task % kBlocks, xh[g]);
+    }
+    __syncthreads();
+    for (int i = 0; i < kRowsPerWave; i += 8) {
+      float d[2][kBlocks];
+      std::uint32_t code[2][kBlocks];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const std::uint8_t* row =
+            base +
+            static_cast<std::size_t>(row0 + i + 4 * r + lane_group) * kRowBytes;
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) {
+          LoadLane(row, b, l, d[r][b], code[r][b]);
+        }
+      }
+      float acc[G][2] = {};
+#pragma unroll
+      for (int b = 0; b < kBlocks; ++b) {
+        Half2 wv[2][8];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          DecodeLane(code[r][b], lut, wv[r]);
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+          if (g < n) {
+            Half2 xv[8];
+            LoadPairs(xh[g] + b * kTrellisBlock + 16 * l, xv);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              acc[g][r] = __builtin_fmaf(d[r][b], Dot16(wv[r], xv), acc[g][r]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int g = 0; g < G; ++g) {
+        if (g < n) {
+          float sums[2];
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            sums[r] = SumLanes(acc[g][r], 8);
+          }
+          if (l == 0) {
+            float* dst =
+                out + static_cast<std::size_t>(sorted[begin + pos + g]) * m;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              dst[row0 + i + 4 * r + lane_group] =
+                  std::isfinite(sums[r]) ? sums[r] : 0.0F;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+__launch_bounds__(256) __global__ void TrellisZeroInvalidRowsKernel(
+    const std::int32_t* __restrict__ ids, std::uint32_t rows,
+    std::uint32_t num_experts, float* __restrict__ out0,
+    float* __restrict__ out1, std::uint32_t width) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows)
+    return;
+  const std::int32_t e = ids[i];
+  if (e >= 0 && static_cast<std::uint32_t>(e) < num_experts)
+    return;
+  float* dst = out0 + static_cast<std::size_t>(i) * width;
+  for (std::uint32_t r = 0; r < width; ++r)
+    dst[r] = 0.0F;
+  if (out1 != nullptr) {
+    dst = out1 + static_cast<std::size_t>(i) * width;
+    for (std::uint32_t r = 0; r < width; ++r)
+      dst[r] = 0.0F;
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -739,6 +1025,80 @@ void TrellisRotateRows(const float* in_f32, const __half* in_f16, __half* out,
     hipLaunchKernelGGL(TrellisRotateKernel<__half>, grid, dim3(kBlockThreads),
                        0, stream, in_f16, out, signs, blocks, k);
   }
+}
+
+bool TrellisBucket(const std::int32_t* ids, std::uint32_t ids_count,
+                   std::uint32_t num_experts, std::int32_t* offsets,
+                   std::int32_t* sorted, std::uint32_t max_sorted,
+                   hipStream_t stream) {
+  if (ids == nullptr || offsets == nullptr || sorted == nullptr ||
+      num_experts == 0 || num_experts > 4096 || ids_count > max_sorted) {
+    return false;
+  }
+  const std::size_t shared = std::size_t{num_experts} * 2 * sizeof(std::uint32_t);
+  hipLaunchKernelGGL(TrellisBucketKernel, dim3(1), dim3(512), shared, stream,
+                     ids, ids_count, num_experts, offsets, sorted, max_sorted);
+  return true;
+}
+
+bool TrellisGatedProjBucketed(
+    const void* gate, const void* up, const float* x, const float* signs,
+    const std::uint32_t* codebook, const std::int32_t* sorted,
+    const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
+    float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
+    std::uint32_t used, hipStream_t stream) {
+  constexpr int kRowsPerWave = 8;
+  constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
+  if (gate == nullptr || up == nullptr || x == nullptr ||
+      signs == nullptr || codebook == nullptr || sorted == nullptr ||
+      offsets == nullptr || num_experts == 0 || k != 2560 ||
+      m % kRows != 0 || tokens == 0 || used == 0 || used > 32) {
+    return false;
+  }
+  const dim3 grid(m / kRows, num_experts);
+  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 8>), grid,
+                     dim3(kBlockThreads), 0, stream,
+                     static_cast<const std::uint8_t*>(gate),
+                     static_cast<const std::uint8_t*>(up), x, signs, codebook,
+                     sorted, offsets, gate_out, up_out, m, used,
+                     std::size_t{0});
+  return true;
+}
+
+bool TrellisDownVecBucketed(const void* w, const float* x,
+                            const float* signs,
+                            const std::uint32_t* codebook,
+                            const std::int32_t* sorted,
+                            const std::int32_t* offsets,
+                            std::uint32_t num_experts, float* out,
+                            std::uint32_t m, std::uint32_t k,
+                            std::uint32_t rows, hipStream_t stream,
+                            std::size_t expert_stride) {
+  constexpr int kRowsPerWave = 16;
+  constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
+  if (w == nullptr || x == nullptr || signs == nullptr ||
+      codebook == nullptr || sorted == nullptr || offsets == nullptr ||
+      num_experts == 0 || k != 640 || m % kRows != 0 || rows == 0) {
+    return false;
+  }
+  const dim3 grid(m / kRows, num_experts);
+  hipLaunchKernelGGL((TrellisDownBucketKernel<640, kRowsPerWave, 8>), grid,
+                     dim3(kBlockThreads), 0, stream,
+                     static_cast<const std::uint8_t*>(w), x, signs, codebook,
+                     sorted, offsets, out, m, expert_stride);
+  return true;
+}
+
+void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,
+                            std::uint32_t num_experts, float* out0,
+                            float* out1, std::uint32_t width,
+                            hipStream_t stream) {
+  if (ids == nullptr || out0 == nullptr || rows == 0) {
+    return;
+  }
+  const dim3 grid((rows + 255) / 256);
+  hipLaunchKernelGGL(TrellisZeroInvalidRowsKernel, grid, dim3(256), 0, stream,
+                     ids, rows, num_experts, out0, out1, width);
 }
 
 }  // namespace gufo::ext::flash_next_gyro::rocm

@@ -54,6 +54,45 @@ void TrellisRotateRows(const float* in_f32, const __half* in_f16, __half* out,
                        const float* signs, std::uint32_t rows, std::uint32_t k,
                        hipStream_t stream);
 
+/// Compacts routed assignments by expert: `sorted[offsets[e] .. offsets[e+1])`
+/// lists the input indices assigned to expert e. This is a single-block
+/// device-side counting sort; it never synchronizes or copies ids to the host.
+/// `max_sorted` bounds the ids that may be compacted.
+bool TrellisBucket(const std::int32_t* ids, std::uint32_t ids_count,
+                   std::uint32_t num_experts, std::int32_t* offsets,
+                   std::int32_t* sorted, std::uint32_t max_sorted,
+                   hipStream_t stream);
+
+/// Expert-bucketed routed gate/up projections for full prefill batches: each
+/// block owns one expert and a row tile, and walks every assignment in the
+/// expert's bucket in G-token groups. Expert weights are decoded once per
+/// group; the input token of assignment `i` is `i / used`.
+bool TrellisGatedProjBucketed(
+    const void* gate, const void* up, const float* x, const float* signs,
+    const std::uint32_t* codebook, const std::int32_t* sorted,
+    const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
+    float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
+    std::uint32_t used, hipStream_t stream);
+
+/// Expert-bucketed routed down projection for full prefill batches: each
+/// block owns one expert and a row tile, and walks its sorted slot rows in
+/// G-slot groups. `rows` is the number of independent slot rows.
+bool TrellisDownVecBucketed(const void* w, const float* x, const float* signs,
+                            const std::uint32_t* codebook,
+                            const std::int32_t* sorted,
+                            const std::int32_t* offsets,
+                            std::uint32_t num_experts, float* out,
+                            std::uint32_t m, std::uint32_t k,
+                            std::uint32_t rows, hipStream_t stream,
+                            std::size_t expert_stride = 0);
+
+/// Writes zero output rows for assignments whose expert id is outside
+/// `[0, num_experts)`; valid assignments are left for the bucketed kernels.
+void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,
+                            std::uint32_t num_experts, float* out0,
+                            float* out1, std::uint32_t width,
+                            hipStream_t stream);
+
 }  // namespace gufo::ext::flash_next_gyro::rocm
 
 #endif  // GUFO_EXT_FLASH_NEXT_GYRO_TRELLIS_HPP_
