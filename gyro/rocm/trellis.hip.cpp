@@ -710,14 +710,13 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
   const std::size_t stride =
       expert_stride != 0 ? expert_stride
                          : static_cast<std::size_t>(m) * kRowBytes;
-  __shared__ __attribute__((aligned(16))) std::uint32_t lut[2048];
   __shared__ __attribute__((aligned(16))) __half xh[G][K];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int wave = tid >> 5;
   const std::uint32_t row0 =
       (blockIdx.x * kWaves + wave) * static_cast<std::uint32_t>(kRowsPerWave);
-  trellis::LoadCodebook(lut, codebook, tid, kBlockThreads);
+  const std::uint32_t* lut = codebook;
   const int lane_group = lane >> 3;
   const int l = lane & 7;
   const std::size_t expert_offset = static_cast<std::size_t>(expert) * stride;
@@ -1058,7 +1057,7 @@ bool TrellisGatedProjBucketed(
     return false;
   }
   const dim3 grid(m / kRows, num_experts);
-  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 10>), grid,
+  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 12>), grid,
                      dim3(kBlockThreads), 0, stream,
                      static_cast<const std::uint8_t*>(gate),
                      static_cast<const std::uint8_t*>(up), x_rot, codebook,
