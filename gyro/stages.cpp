@@ -217,7 +217,7 @@ private:
       if (!rocm::TrellisGatedProjBucketedWmma(
               gate.data(), up.data(), rotated_, codebook_, sorted_, offsets_,
               num_experts_, jobs[0].out, jobs[1].out, m, k, in.rows, used,
-              ctx.stream, format->tqp6))
+              ctx.stream, format->tqp_k))
         return Fail(ctx, "Gyro prefill gate/up projection failed");
       rocm::TrellisZeroInvalidRows(in.ids,
                                    static_cast<std::uint32_t>(slot_count),
@@ -232,7 +232,7 @@ private:
               gate.data(), up.data(), in.x + static_cast<std::size_t>(at) * k,
               signs, codebook_, in.ids + static_cast<std::size_t>(at) * used,
               jobs[0].out + slot_offset, jobs[1].out + slot_offset, m, k, rows,
-              used, ctx.stream, format->tqp6))
+              used, ctx.stream, format->tqp_k))
         return Fail(ctx, "Gyro trellis gate/up projection failed");
     }
     return true;
@@ -261,7 +261,7 @@ private:
         if (!rocm::TrellisDownWmmaBucketed(
                 w.data(), rotated_, codebook_, sorted_, offsets_, num_experts_,
                 out + static_cast<std::size_t>(at) * m, m, k, rows,
-                ctx.stream, format->tqp6))
+                ctx.stream, format->tqp_k))
           return Fail(ctx, "Gyro prefill down projection failed");
         rocm::TrellisZeroInvalidRows(in.ids + at, rows, num_experts_,
                                      out + static_cast<std::size_t>(at) * m,
@@ -275,7 +275,7 @@ private:
                                 in.x + static_cast<std::size_t>(at) * k, signs,
                                 codebook_, in.ids + at,
                                 out + static_cast<std::size_t>(at) * m, m, k,
-                                rows, 1, ctx.stream, format->tqp6))
+                                rows, 1, ctx.stream, format->tqp_k))
         return Fail(ctx, "Gyro trellis down projection failed");
     }
     return true;

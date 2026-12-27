@@ -147,7 +147,7 @@ struct Binder {
       fmt.row_bytes =
           ::gufo::ext::flash_next_gyro::EncodedSizeBytes(info->type, static_cast<std::uint64_t>(cols));
       fmt.role = role;
-      fmt.tqp6 = IsTQP6(info->type);
+      fmt.tqp_k = static_cast<std::uint8_t>(TqpK(info->type));
       t.format_state = &fmt;
     }
     // Locate the shard so disk readers can address the payload directly, and
@@ -202,7 +202,8 @@ struct Binder {
     const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
                         GgmlType::kF32};
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0, kTQ2T, kTQP6};
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, kTQ2T, kTQP5,
+                          kTQP6, kTQP7};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);

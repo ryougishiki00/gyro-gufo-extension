@@ -121,28 +121,30 @@ struct Tq2Traits {
   }
 };
 
-/// TQP6 (the file's TQ3_0) policy: a 50-byte block is an F16 scale and 48
-/// code bytes holding 64 six-bit steps; each step has one 16-bit state and
-/// yields one codebook pair (two weights). Lane l owns steps 8l..8l+7, so
-/// its 16 weights are contiguous like TQ2_T's. The 8 states of a lane span
-/// 58 bits starting at byte 42-6l (circularly); an 8-byte window starting
-/// there carries all of them, with step i at bit offset (7-i)*6.
-struct Tqp6Traits {
-  using Code = std::uint64_t;
-  static constexpr int kBlockBytes = 50;
+/// TQP5/6/7 policy: a (2 + 8K)-byte block is an F16 scale and 8K code bytes
+/// holding 64 K-bit steps; each step has one 16-bit state and yields one
+/// codebook pair (two weights). Lane l owns steps 8l..8l+7, so its 16 weights
+/// are contiguous like TQ2_T's. The 8 states span 7K+16 bits starting at byte
+/// (7-l)K (circularly); a 9-byte window covers K=7 as well, with step i at
+/// bit offset K*(7-i).
+template<int K>
+struct TqpTraits {
+  using Code = unsigned __int128;
+  static constexpr int kBlockBytes = 2 + 8 * K;
 
   __device__ __forceinline__ static Code LoadCode(const std::uint8_t* row,
                                                   int b, int l) {
     const std::uint8_t* qs =
         row + static_cast<std::size_t>(b) * kBlockBytes + 2;
-    const int i0 = 42 - 6 * l;
-    std::uint64_t bits = 0;
+    const int qs_bytes = 8 * K;
+    const int i0 = (7 - l) * K;
+    unsigned __int128 bits = 0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < 9; ++j) {
       int index = i0 + j;
-      if (index >= 48)
-        index -= 48;
-      bits |= static_cast<std::uint64_t>(qs[index]) << (8 * j);
+      if (index >= qs_bytes)
+        index -= qs_bytes;
+      bits |= static_cast<unsigned __int128>(qs[index]) << (8 * j);
     }
     return bits;
   }
@@ -160,12 +162,27 @@ struct Tqp6Traits {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const std::uint32_t s =
-          static_cast<std::uint32_t>(code >> ((7 - i) * 6)) & 0xFFFFU;
+          static_cast<std::uint32_t>(code >> (K * (7 - i))) & 0xFFFFU;
       const std::uint32_t x = (s & 0x7FFFU) * 0x9E3779B1U;
       out[i] = __builtin_bit_cast(Half2, lut[x >> 21]);
     }
   }
 };
+
+/// Dispatches the four policy types without duplicating every host body.
+template<class Run>
+inline bool DispatchTqp(int tqp_k, Run&& run) {
+  switch (tqp_k) {
+    case 5:
+      return run(TqpTraits<5>{});
+    case 6:
+      return run(TqpTraits<6>{});
+    case 7:
+      return run(TqpTraits<7>{});
+    default:
+      return run(Tq2Traits{});
+  }
+}
 
 /// Unscaled dot of decoded weights with sixteen activations, accumulated
 /// in F32 in weight order.
@@ -1401,7 +1418,7 @@ bool TrellisGatedProj(const void* gate, const void* up, const float* x,
                       const float* signs, const std::uint32_t* codebook,
                       const std::int32_t* ids, float* gate_out, float* up_out,
                       std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-                      std::uint32_t used, hipStream_t stream, bool tqp6) {
+                      std::uint32_t used, hipStream_t stream, int tqp_k) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
   const auto run = [&](auto traits) -> bool {
@@ -1431,14 +1448,14 @@ bool TrellisGatedProj(const void* gate, const void* up, const float* x,
     }
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 bool TrellisDownVec(const void* w, const float* x, const float* signs,
                     const std::uint32_t* codebook, const std::int32_t* ids,
                     float* out, std::uint32_t m, std::uint32_t k,
                     std::uint32_t tokens, std::uint32_t used,
-                    hipStream_t stream, bool tqp6,
+                    hipStream_t stream, int tqp_k,
                     std::size_t expert_stride) {
   constexpr int kRowsPerWave = 16;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
@@ -1471,7 +1488,7 @@ bool TrellisDownVec(const void* w, const float* x, const float* signs,
     }
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 void TrellisRotateRows(const float* in_f32, const __half* in_f16, __half* out,
@@ -1510,7 +1527,7 @@ bool TrellisGatedProjBucketed(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream, bool tqp6) {
+    std::uint32_t used, hipStream_t stream, int tqp_k) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
   const auto run = [&](auto traits) -> bool {
@@ -1530,7 +1547,7 @@ bool TrellisGatedProjBucketed(
                        std::size_t{0});
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 bool TrellisGatedProjBucketedWmma(
@@ -1538,7 +1555,7 @@ bool TrellisGatedProjBucketedWmma(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream, bool tqp6) {
+    std::uint32_t used, hipStream_t stream, int tqp_k) {
   const auto run = [&](auto traits) -> bool {
     using Traits = decltype(traits);
     if (gate == nullptr || up == nullptr || x_rot == nullptr ||
@@ -1556,7 +1573,7 @@ bool TrellisGatedProjBucketedWmma(
                        std::size_t{0});
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 bool TrellisDownVecBucketed(const void* w, const float* x,
@@ -1566,7 +1583,7 @@ bool TrellisDownVecBucketed(const void* w, const float* x,
                             const std::int32_t* offsets,
                             std::uint32_t num_experts, float* out,
                             std::uint32_t m, std::uint32_t k,
-                            std::uint32_t rows, hipStream_t stream, bool tqp6,
+                            std::uint32_t rows, hipStream_t stream, int tqp_k,
                             std::size_t expert_stride) {
   constexpr int kRowsPerWave = 16;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
@@ -1584,7 +1601,7 @@ bool TrellisDownVecBucketed(const void* w, const float* x,
                        sorted, offsets, out, m, expert_stride);
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
@@ -1593,7 +1610,7 @@ bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
                              const std::int32_t* offsets,
                              std::uint32_t num_experts, float* out,
                              std::uint32_t m, std::uint32_t k,
-                             std::uint32_t rows, hipStream_t stream, bool tqp6,
+                             std::uint32_t rows, hipStream_t stream, int tqp_k,
                              std::size_t expert_stride) {
   const auto run = [&](auto traits) -> bool {
     using Traits = decltype(traits);
@@ -1608,7 +1625,7 @@ bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
                        codebook, sorted, offsets, out, m, expert_stride);
     return true;
   };
-  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
+  return DispatchTqp(tqp_k, run);
 }
 
 void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,

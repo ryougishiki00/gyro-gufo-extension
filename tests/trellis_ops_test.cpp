@@ -131,7 +131,7 @@ void CheckClose(double got, double want, const char* what) {
                              std::to_string(want));
 }
 
-void TestTqp6() {
+void TestTqp(int tqp_k, int type, const char* label) {
   constexpr std::size_t kExperts = 2;
   constexpr std::uint32_t kHidden = 2560;
   constexpr std::uint32_t kFfn = 640;
@@ -141,11 +141,9 @@ void TestTqp6() {
   constexpr std::uint32_t kSlots = kTokens * kUsed;
 
   Arena arena;
-  const auto gate_w =
-      MakeWeights(kExperts, kFfn, kHidden, 101, TQ_TYPE_TQP6);
-  const auto up_w = MakeWeights(kExperts, kFfn, kHidden, 103, TQ_TYPE_TQP6);
-  const auto down_w =
-      MakeWeights(kExperts, kDownRows, kFfn, 107, TQ_TYPE_TQP6);
+  const auto gate_w = MakeWeights(kExperts, kFfn, kHidden, 101, type);
+  const auto up_w = MakeWeights(kExperts, kFfn, kHidden, 103, type);
+  const auto down_w = MakeWeights(kExperts, kDownRows, kFfn, 107, type);
   const auto signs_h = MakeSigns(kHidden, 109);
   const auto signs_f = MakeSigns(kFfn, 113);
   const auto x = MakeRows(kTokens, kHidden, 127);
@@ -173,7 +171,7 @@ void TestTqp6() {
   hipStream_t stream = nullptr;
   CheckHip(hipStreamCreate(&stream), "hipStreamCreate");
   if (!q::TrellisGatedProj(gate_d, up_d, x_d, sh_d, cb_d, ids_d, gate_o, up_o,
-                           kFfn, kHidden, kTokens, kUsed, stream, true))
+                           kFfn, kHidden, kTokens, kUsed, stream, tqp_k))
     throw std::runtime_error("TQP6 gated projection was rejected");
   auto g = Download(gate_o, gate_out.size());
   auto u = Download(up_o, up_out.size());
@@ -208,11 +206,11 @@ void TestTqp6() {
   auto* uw_d = arena.Upload(uw_v);
   if (!q::TrellisGatedProjBucketed(
           gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gb_d, ub_d,
-          kFfn, kHidden, kTokens, kUsed, stream, true))
+          kFfn, kHidden, kTokens, kUsed, stream, tqp_k))
     throw std::runtime_error("TQP6 bucketed gated projection was rejected");
   if (!q::TrellisGatedProjBucketedWmma(
           gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gw_d, uw_d,
-          kFfn, kHidden, kTokens, kUsed, stream, true))
+          kFfn, kHidden, kTokens, kUsed, stream, tqp_k))
     throw std::runtime_error("TQP6 WMMA gated projection was rejected");
   auto gb = Download(gb_d, gb_v.size());
   auto ub = Download(ub_d, ub_v.size());
@@ -245,11 +243,11 @@ void TestTqp6() {
   auto* down_v_d = arena.Upload(down_v);
   auto* down_wm_d = arena.Upload(down_wm);
   if (!q::TrellisDownVec(down_d, act_d, sf_d, cb_d, ids_d, down_v_d, kDownRows,
-                         kFfn, kSlots, 1, stream, true))
+                         kFfn, kSlots, 1, stream, tqp_k))
     throw std::runtime_error("TQP6 down vector projection was rejected");
   if (!q::TrellisDownWmmaBucketed(
           down_d, act_rot_d, cb_d, sorted_d, offsets_d, kExperts, down_wm_d,
-          kDownRows, kFfn, kSlots, stream, true))
+          kDownRows, kFfn, kSlots, stream, tqp_k))
     throw std::runtime_error("TQP6 WMMA down projection was rejected");
   auto dv = Download(down_v_d, down_v.size());
   auto dw = Download(down_wm_d, down_wm.size());
@@ -271,7 +269,7 @@ void TestTqp6() {
   if (down_diff > 1e-4)
     throw std::runtime_error("TQP6 down WMMA and vector disagree");
   (void)wm_down_diff;
-  std::cout << "TQP6: gate " << gate_diff << " up " << up_diff
+  std::cout << label << ": gate " << gate_diff << " up " << up_diff
             << " wmma gate " << wm_gate_diff << " wmma up " << wm_up_diff
             << " down " << down_diff << "\n";
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
@@ -565,7 +563,9 @@ int main() {
   std::cout << "large buckets: gate " << large_gate_diff << " up "
             << large_up_diff << " down " << large_down_diff << "\n";
 
-  TestTqp6();
+  TestTqp(5, TQ_TYPE_TQP5, "TQP5");
+  TestTqp(6, TQ_TYPE_TQP6, "TQP6");
+  TestTqp(7, TQ_TYPE_TQP7, "TQP7");
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
   std::cout << "PASS: TQ2_T/TQP6 gate/up and down kernels match the scalar codec on "
             << prop.gcnArchName << " (flat, bucketed and large-bucket paths)\n";
