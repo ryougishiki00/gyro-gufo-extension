@@ -248,15 +248,25 @@ private:
       return Fail(ctx, "Gyro down signs were not attached");
     if (in.rows > kMaxGroupSlots && num_experts_ != 0 &&
         in.rows <= max_slots_) {
-      if (!rocm::TrellisBucket(in.ids, in.rows, num_experts_, offsets_, sorted_,
-                               max_slots_, ctx.stream))
-        return Fail(ctx, "Gyro prefill bucket failed");
-      if (!rocm::TrellisDownVecBucketed(w.data(), in.x, signs, codebook_,
-                                        sorted_, offsets_, num_experts_, out, m,
-                                        k, in.rows, ctx.stream))
-        return Fail(ctx, "Gyro prefill down projection failed");
-      rocm::TrellisZeroInvalidRows(in.ids, in.rows, num_experts_, out, nullptr,
-                                   m, ctx.stream);
+      // rotated_ holds max_batch * 2560 halfs; one down row needs only k=640,
+      // so process max_batch * 4 slot rows per chunk.
+      const std::uint32_t chunk = std::max<std::uint32_t>(1, max_slots_ / 8);
+      for (std::uint32_t at = 0; at < in.rows; at += chunk) {
+        const std::uint32_t rows = std::min(chunk, in.rows - at);
+        rocm::TrellisRotateRows(in.x + static_cast<std::size_t>(at) * k, nullptr,
+                                rotated_, signs, rows, k, ctx.stream);
+        if (!rocm::TrellisBucket(in.ids + at, rows, num_experts_, offsets_,
+                                 sorted_, max_slots_, ctx.stream))
+          return Fail(ctx, "Gyro prefill bucket failed");
+        if (!rocm::TrellisDownWmmaBucketed(
+                w.data(), rotated_, codebook_, sorted_, offsets_, num_experts_,
+                out + static_cast<std::size_t>(at) * m, m, k, rows,
+                ctx.stream))
+          return Fail(ctx, "Gyro prefill down projection failed");
+        rocm::TrellisZeroInvalidRows(in.ids + at, rows, num_experts_,
+                                     out + static_cast<std::size_t>(at) * m,
+                                     nullptr, m, ctx.stream);
+      }
       return true;
     }
     for (std::uint32_t at = 0; at < in.rows; at += kMaxGroupSlots) {

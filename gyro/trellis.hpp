@@ -96,6 +96,18 @@ bool TrellisDownVecBucketed(const void* w, const float* x, const float* signs,
                             std::uint32_t rows, hipStream_t stream,
                             std::size_t expert_stride = 0);
 
+/// WMMA variant of TrellisDownVecBucketed: 128 output rows x 64 slots per
+/// block, with rotated F16 inputs supplied by the caller. Requires k == 640
+/// and m % 128 == 0.
+bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
+                             const std::uint32_t* codebook,
+                             const std::int32_t* sorted,
+                             const std::int32_t* offsets,
+                             std::uint32_t num_experts, float* out,
+                             std::uint32_t m, std::uint32_t k,
+                             std::uint32_t rows, hipStream_t stream,
+                             std::size_t expert_stride = 0);
+
 /// Writes zero output rows for assignments whose expert id is outside
 /// `[0, num_experts)`; valid assignments are left for the bucketed kernels.
 void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,
