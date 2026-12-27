@@ -116,8 +116,12 @@ __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
 /// slices of 16, then the TQ2 block scale for every output row.
 __device__ __forceinline__ void WmmaAccumulateTile(
     const __half* s_w, const __half* s_act, const float* s_d, int rg, int ct,
-    int sub, int half_id, v8f* acc) {
+    int sub, int half_id, int valid, v8f* acc) {
   constexpr int kLdsStride = 144;
+  const int token_base = ct * 32;
+  if (token_base >= valid)
+    return;
+  const bool second_cc = token_base + 16 < valid;
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
   v8f pl[2][2];
 #pragma unroll
@@ -137,16 +141,22 @@ __device__ __forceinline__ void WmmaAccumulateTile(
           s_w + (rg * 32 + rr * 16 + sub) * kLdsStride + q * 16,
           sizeof(v16h));
 #pragma unroll
-    for (int cc = 0; cc < 2; ++cc)
+    for (int cc = 0; cc < 2; ++cc) {
+      if (cc == 1 && !second_cc)
+        continue;
       __builtin_memcpy(
           &bv[cc],
           s_act + (ct * 32 + cc * 16 + sub) * kLdsStride + q * 16,
           sizeof(v16h));
+    }
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
 #pragma unroll
-      for (int cc = 0; cc < 2; ++cc)
+      for (int cc = 0; cc < 2; ++cc) {
+        if (cc == 1 && !second_cc)
+          continue;
         pl[rr][cc] = Wmma(a[rr], bv[cc], pl[rr][cc]);
+      }
     }
   }
 #pragma unroll
@@ -157,6 +167,8 @@ __device__ __forceinline__ void WmmaAccumulateTile(
       drow[i] = s_d[rg * 32 + rr * 16 + 2 * i + half_id];
 #pragma unroll
     for (int cc = 0; cc < 2; ++cc) {
+      if (cc == 1 && !second_cc)
+        continue;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         acc[rr * 2 + cc][i] =
@@ -919,6 +931,9 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
   for (std::uint32_t t0 = 0; t0 < total; t0 += 128) {
     const bool second = t0 + 64 < total;
+    const int valid0 = min<int>(64, static_cast<int>(total - t0));
+    const int valid1 =
+        second ? min<int>(64, static_cast<int>(total - t0 - 64)) : 0;
     v8f acc[2][2][2];
 #pragma unroll
     for (int ti = 0; ti < 2; ++ti) {
@@ -965,7 +980,7 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
       }
       __syncthreads();
       WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
-                         half_id, &acc[0][0][0]);
+                         half_id, valid0, &acc[0][0][0]);
       __syncthreads();
       if (second) {
         for (int idx = tid; idx < 64 * 16; idx += 256) {
@@ -988,7 +1003,7 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         }
         __syncthreads();
         WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
-                           half_id, &acc[1][0][0]);
+                           half_id, valid1, &acc[1][0][0]);
         __syncthreads();
       }
     }
@@ -1063,6 +1078,9 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
   for (std::uint32_t t0 = 0; t0 < total; t0 += 128) {
     const bool second = t0 + 64 < total;
+    const int valid0 = min<int>(64, static_cast<int>(total - t0));
+    const int valid1 =
+        second ? min<int>(64, static_cast<int>(total - t0 - 64)) : 0;
     v8f acc[2][2][2];
 #pragma unroll
     for (int ti = 0; ti < 2; ++ti) {
@@ -1108,7 +1126,7 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
       }
       __syncthreads();
       WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
-                         half_id, &acc[0][0][0]);
+                         half_id, valid0, &acc[0][0][0]);
       __syncthreads();
       if (second) {
         for (int idx = tid; idx < 64 * 16; idx += 256) {
@@ -1129,7 +1147,7 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
         }
         __syncthreads();
         WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
-                           half_id, &acc[1][0][0]);
+                           half_id, valid1, &acc[1][0][0]);
         __syncthreads();
       }
     }
