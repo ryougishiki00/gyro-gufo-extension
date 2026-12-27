@@ -212,8 +212,71 @@ int main() {
                  "down output");
     }
   }
+  // Expert-bucketed prefill path (bucket sort + full-width gate/down groups).
+  auto* offsets_d = arena.Upload(std::vector<std::int32_t>(kExperts + 1));
+  auto* sorted_d = arena.Upload(std::vector<std::int32_t>(kSlots));
+  if (!q::TrellisBucket(ids_d, kSlots, kExperts, offsets_d, sorted_d, kSlots,
+                        stream))
+    throw std::runtime_error("bucket sort was rejected");
+  auto offsets = Download(offsets_d, kExperts + 1);
+  auto sorted = Download(sorted_d, kSlots);
+  for (std::uint32_t e = 0; e < kExperts; ++e) {
+    if (offsets[e] > offsets[e + 1] || offsets[e + 1] > kSlots)
+      throw std::runtime_error("bucket offsets are not monotonic");
+    for (std::int32_t i = offsets[e]; i < offsets[e + 1]; ++i) {
+      if (static_cast<std::uint32_t>(ids[sorted[i]]) != e)
+        throw std::runtime_error("bucket sort placed an id in the wrong bucket");
+    }
+  }
+  if (offsets[kExperts] != kSlots)
+    throw std::runtime_error("bucket sort lost assignments");
+
+  auto* xr_d = arena.Upload(std::vector<__half>(kTokens * kHidden));
+  q::TrellisRotateRows(x_d, nullptr, xr_d, sh_d, kTokens, kHidden, stream);
+
+  std::vector<float> gate_b(kSlots * kFfn, -1.0F);
+  std::vector<float> up_b(kSlots * kFfn, -1.0F);
+  std::vector<float> down_b(kSlots * kDownRows, -1.0F);
+  auto* gate_b_d = arena.Upload(gate_b);
+  auto* up_b_d = arena.Upload(up_b);
+  auto* down_b_d = arena.Upload(down_b);
+  if (!q::TrellisGatedProjBucketed(
+          gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gate_b_d,
+          up_b_d, kFfn, kHidden, kTokens, kUsed, stream))
+    throw std::runtime_error("bucketed gated projection was rejected");
+  auto gb = Download(gate_b_d, gate_b.size());
+  auto ub = Download(up_b_d, up_b.size());
+  for (std::size_t s = 0; s < kSlots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (std::uint32_t r = 0; r < kFfn; r += 32) {
+      CheckClose(gb[s * kFfn + r],
+                 Dot(gate_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "bucketed gate output");
+      CheckClose(ub[s * kFfn + r],
+                 Dot(up_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "bucketed up output");
+    }
+  }
+
+  if (!q::TrellisDownVecBucketed(
+          down_d, act_d, sf_d, cb_d, sorted_d, offsets_d, kExperts, down_b_d,
+          kDownRows, kFfn, kSlots, stream))
+    throw std::runtime_error("bucketed down projection was rejected");
+  auto db = Download(down_b_d, down_b.size());
+  for (std::size_t s = 0; s < kSlots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (std::uint32_t r = 0; r < kDownRows; r += 32) {
+      CheckClose(db[s * kDownRows + r],
+                 Dot(down_w.rows.data() + (e * kDownRows + r) * kFfn,
+                     act_rot.data() + s * kFfn, kFfn),
+                 "bucketed down output");
+    }
+  }
+
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
   std::cout << "PASS: TQ2_T gate/up and down kernels match the scalar codec on "
-            << prop.gcnArchName << "\n";
+            << prop.gcnArchName << " (flat and bucketed paths)\n";
   return 0;
 }
