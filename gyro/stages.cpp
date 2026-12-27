@@ -1,6 +1,7 @@
 #include "gyro/stages.hpp"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,7 @@ struct Layout {
   std::size_t codebook{0};
   std::size_t offsets{0};
   std::size_t sorted{0};
+  std::size_t rotated{0};
   std::uint32_t num_experts{0};
   std::uint32_t max_slots{0};
   struct Signs {
@@ -94,6 +96,11 @@ Layout Plan(const fn::Limits& limits) {
   p.sorted = at;
   at = (at + static_cast<std::size_t>(p.max_slots) * sizeof(std::int32_t) + 255) /
            256 * 256;
+  p.rotated = at;
+  at = (at + static_cast<std::size_t>(std::max<std::uint32_t>(1, limits.max_batch)) *
+                 2560 * sizeof(std::uint16_t) +
+       255) /
+       256 * 256;
   p.total = at;
   return p;
 }
@@ -117,6 +124,7 @@ public:
     codebook_ = reinterpret_cast<const std::uint32_t*>(base + layout.codebook);
     offsets_ = reinterpret_cast<std::int32_t*>(base + layout.offsets);
     sorted_ = reinterpret_cast<std::int32_t*>(base + layout.sorted);
+    rotated_ = reinterpret_cast<__half*>(base + layout.rotated);
     num_experts_ = layout.num_experts;
     max_slots_ = layout.max_slots;
     device_signs_.clear();
@@ -200,12 +208,14 @@ private:
         static_cast<std::uint64_t>(in.rows) * used;
     if (slot_count > kMaxGroupSlots && num_experts_ != 0 &&
         slot_count <= max_slots_) {
+      rocm::TrellisRotateRows(in.x, nullptr, rotated_, signs, in.rows, k,
+                              ctx.stream);
       if (!rocm::TrellisBucket(in.ids, static_cast<std::uint32_t>(slot_count),
                                num_experts_, offsets_, sorted_, max_slots_,
                                ctx.stream))
         return Fail(ctx, "Gyro prefill bucket failed");
       if (!rocm::TrellisGatedProjBucketed(
-              gate.data(), up.data(), in.x, signs, codebook_, sorted_, offsets_,
+              gate.data(), up.data(), rotated_, codebook_, sorted_, offsets_,
               num_experts_, jobs[0].out, jobs[1].out, m, k, in.rows, used,
               ctx.stream))
         return Fail(ctx, "Gyro prefill gate/up projection failed");
@@ -264,6 +274,7 @@ private:
   const std::uint32_t* codebook_{nullptr};
   std::int32_t* offsets_{nullptr};
   std::int32_t* sorted_{nullptr};
+  __half* rotated_{nullptr};
   std::uint32_t num_experts_{0};
   std::uint32_t max_slots_{0};
   std::unordered_map<const float*, float*> device_signs_;

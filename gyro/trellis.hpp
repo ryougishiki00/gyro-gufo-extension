@@ -68,7 +68,7 @@ bool TrellisBucket(const std::int32_t* ids, std::uint32_t ids_count,
 /// expert's bucket in G-token groups. Expert weights are decoded once per
 /// group; the input token of assignment `i` is `i / used`.
 bool TrellisGatedProjBucketed(
-    const void* gate, const void* up, const float* x, const float* signs,
+    const void* gate, const void* up, const __half* x_rot,
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,

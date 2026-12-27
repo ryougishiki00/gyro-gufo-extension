@@ -691,8 +691,7 @@ __launch_bounds__(512) __global__ void TrellisBucketKernel(
 template<int K, int kRowsPerWave, int G>
 __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
     const std::uint8_t* __restrict__ gate,
-    const std::uint8_t* __restrict__ up, const float* __restrict__ x,
-    const float* __restrict__ signs,
+    const std::uint8_t* __restrict__ up, const __half* __restrict__ x_rot,
     const std::uint32_t* __restrict__ codebook,
     const std::int32_t* __restrict__ sorted,
     const std::int32_t* __restrict__ offsets,
@@ -728,10 +727,13 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
     const int n = min<int>(G, static_cast<int>(total - base));
     for (int task = wave; task < n * kBlocks; task += kWaves) {
       const int g = task / kBlocks;
+      const int b = task % kBlocks;
       const std::int32_t slot = sorted[begin + base + g];
       const std::uint32_t token = static_cast<std::uint32_t>(slot) / used;
-      RotateBlockToLds(x + static_cast<std::size_t>(token) * K, signs,
-                       task % kBlocks, xh[g]);
+      const auto* src = reinterpret_cast<const uint2*>(
+          x_rot + static_cast<std::size_t>(token) * K + b * kTrellisBlock);
+      auto* dst = reinterpret_cast<uint2*>(xh[g] + b * kTrellisBlock);
+      dst[lane] = src[lane];
     }
     __syncthreads();
     for (int i = 0; i < kRowsPerWave; i += 2) {
@@ -1042,24 +1044,24 @@ bool TrellisBucket(const std::int32_t* ids, std::uint32_t ids_count,
 }
 
 bool TrellisGatedProjBucketed(
-    const void* gate, const void* up, const float* x, const float* signs,
+    const void* gate, const void* up, const __half* x_rot,
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
     std::uint32_t used, hipStream_t stream) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
-  if (gate == nullptr || up == nullptr || x == nullptr ||
-      signs == nullptr || codebook == nullptr || sorted == nullptr ||
-      offsets == nullptr || num_experts == 0 || k != 2560 ||
-      m % kRows != 0 || tokens == 0 || used == 0 || used > 32) {
+  if (gate == nullptr || up == nullptr || x_rot == nullptr ||
+      codebook == nullptr || sorted == nullptr || offsets == nullptr ||
+      num_experts == 0 || k != 2560 || m % kRows != 0 || tokens == 0 ||
+      used == 0 || used > 32) {
     return false;
   }
   const dim3 grid(m / kRows, num_experts);
   hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 10>), grid,
                      dim3(kBlockThreads), 0, stream,
                      static_cast<const std::uint8_t*>(gate),
-                     static_cast<const std::uint8_t*>(up), x, signs, codebook,
+                     static_cast<const std::uint8_t*>(up), x_rot, codebook,
                      sorted, offsets, gate_out, up_out, m, used,
                      std::size_t{0});
   return true;
