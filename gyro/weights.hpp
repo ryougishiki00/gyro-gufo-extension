@@ -20,12 +20,12 @@
 namespace gufo::ext::flash_next_gyro {
 
 using ::gufo::core::GgufReader;
-using ::gufo::models::qwen38_flash_next::Config;
-using ::gufo::models::qwen38_flash_next::HcMixer;
-using ::gufo::models::qwen38_flash_next::LayerWeights;
-using ::gufo::models::qwen38_flash_next::ModelWeights;
-using ::gufo::models::qwen38_flash_next::MtpWeights;
-using ::gufo::models::qwen38_flash_next::TensorRef;
+using ::gufo::models::qwen4exp::Config;
+using ::gufo::models::qwen4exp::HcMixer;
+using ::gufo::models::qwen4exp::LayerWeights;
+using ::gufo::models::qwen4exp::ModelWeights;
+using ::gufo::models::qwen4exp::MtpWeights;
+using ::gufo::models::qwen4exp::TensorRef;
 
 /// Host-owned storage the bound descriptors point into: TQ2_T formats outlive
 /// the binder, so both the descriptors and the decoded signs live here.

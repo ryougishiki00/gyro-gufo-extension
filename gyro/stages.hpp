@@ -11,7 +11,7 @@ namespace gufo::ext::flash_next_gyro {
 /// every other stage is Gufo's default. Register only the linear hooks: the
 /// runner's own MoE passes the routed gate/up pair and down through Linear and
 /// LinearGroup, and applies SwiGLU and the epilogue itself.
-[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::flash_next::Stages>
+[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::qwen4exp::Stages>
 CreateGyroStages();
 
 }  // namespace gufo::ext::flash_next_gyro

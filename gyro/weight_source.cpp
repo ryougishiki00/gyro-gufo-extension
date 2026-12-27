@@ -20,14 +20,14 @@
 namespace gufo::ext::flash_next_gyro {
 namespace {
 
-namespace fn = ::gufo::ext::qwen::flash_next;
+namespace fn = ::gufo::ext::qwen::qwen4exp;
 using ::gufo::core::GgufMappedRegion;
 using ::gufo::core::GgufReader;
-using ::gufo::models::qwen38_flash_next::Config;
-using ::gufo::models::qwen38_flash_next::ModelWeights;
-using ::gufo::models::qwen38_flash_next::MtpWeights;
-using ::gufo::models::qwen38_flash_next::NgramTable;
-using ::gufo::models::qwen38_flash_next::TensorRef;
+using ::gufo::models::qwen4exp::Config;
+using ::gufo::models::qwen4exp::ModelWeights;
+using ::gufo::models::qwen4exp::MtpWeights;
+using ::gufo::models::qwen4exp::NgramTable;
+using ::gufo::models::qwen4exp::TensorRef;
 
 class GyroWeightSource final : public fn::WeightSource {
 public:

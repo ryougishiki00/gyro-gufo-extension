@@ -12,7 +12,7 @@ namespace gufo::ext::flash_next_gyro {
 /// Creates the source that reads a Gyro-M TQ2_T GGUF and a separate shared
 /// Q8_0 MTP sidecar. Gufo owns the tokenizer, n-gram table, runtime and
 /// drafting; this source only binds descriptors and uploads encoded experts.
-[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::flash_next::WeightSource>
+[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::qwen4exp::WeightSource>
 CreateGyroWeightSource();
 
 /// GGUF-level probe used by both the path and reader provider hooks.

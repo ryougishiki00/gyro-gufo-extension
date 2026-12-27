@@ -146,7 +146,7 @@ struct Binder {
       fmt.width = static_cast<std::uint32_t>(cols);
       fmt.experts = static_cast<std::uint32_t>(experts);
       fmt.row_bytes =
-          EncodedSizeBytes(info->type, static_cast<std::int64_t>(cols));
+          ::gufo::ext::flash_next_gyro::EncodedSizeBytes(info->type, static_cast<std::uint64_t>(cols));
       fmt.role = role;
       t.format_state = &fmt;
     }
@@ -154,7 +154,7 @@ struct Binder {
     // so a payload running past its shard is caught here rather than as a
     // fault later.
     const std::size_t size = gyro
-                                 ? EncodedSizeBytes(info->type, cols * rows * experts)
+                                 ? ::gufo::ext::flash_next_gyro::EncodedSizeBytes(info->type, cols * rows * experts)
                                  : t.SizeBytes();
     const auto regions = reader.GetMappedRegions();
     const auto address = reinterpret_cast<std::uintptr_t>(info->data);

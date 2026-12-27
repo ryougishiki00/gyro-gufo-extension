@@ -18,7 +18,7 @@
 namespace gufo::ext::flash_next_gyro {
 namespace {
 
-namespace fn = ::gufo::ext::qwen::flash_next;
+namespace fn = ::gufo::ext::qwen::qwen4exp;
 namespace rocm = gufo::ext::flash_next_gyro::rocm;
 using fn::LinearInput;
 using fn::LinearJob;
