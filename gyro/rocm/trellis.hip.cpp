@@ -1056,7 +1056,7 @@ bool TrellisGatedProjBucketed(
     return false;
   }
   const dim3 grid(m / kRows, num_experts);
-  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 4>), grid,
+  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 10>), grid,
                      dim3(kBlockThreads), 0, stream,
                      static_cast<const std::uint8_t*>(gate),
                      static_cast<const std::uint8_t*>(up), x, signs, codebook,
@@ -1102,4 +1102,5 @@ void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,
 }
 
 }  // namespace gufo::ext::flash_next_gyro::rocm
+
 
