@@ -850,6 +850,7 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
   float* out = is_up ? up_out : gate_out;
   __shared__ __attribute__((aligned(16))) __half s_act[64][kLdsStride];
   __shared__ __attribute__((aligned(16))) __half s_w[128][kLdsStride];
+  __shared__ __attribute__((aligned(16))) float s_d[128];
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int wave = tid >> 5;
@@ -895,13 +896,21 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         LoadLane(rowp, b, seg, d, code);
         Half2 h[8];
         DecodeLane(code, lut, h);
-        const Half2 sc = {static_cast<_Float16>(d), static_cast<_Float16>(d)};
+        if (seg == 0)
+          s_d[row] = d;
         auto* dst = reinterpret_cast<Half2*>(&s_w[row][seg * 16]);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-          dst[i] = h[i] * sc;
+          dst[i] = h[i];
       }
       __syncthreads();
+      v8f pl[2][2];
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc)
+          pl[rr][cc] = zero;
+      }
 #pragma unroll
       for (int q = 0; q < 8; ++q) {
         v16h a[2];
@@ -919,7 +928,21 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         for (int rr = 0; rr < 2; ++rr) {
 #pragma unroll
           for (int cc = 0; cc < 2; ++cc)
-            acc[rr][cc] = Wmma(a[rr], bv[cc], acc[rr][cc]);
+            pl[rr][cc] = Wmma(a[rr], bv[cc], pl[rr][cc]);
+        }
+      }
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        float drow[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          drow[i] = s_d[rg * 32 + rr * 16 + 2 * i + half_id];
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            acc[rr][cc][i] =
+                __builtin_fmaf(drow[i], pl[rr][cc][i], acc[rr][cc][i]);
         }
       }
       __syncthreads();
