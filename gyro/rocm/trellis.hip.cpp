@@ -33,6 +33,14 @@ __device__ __forceinline__ void LoadLane(const std::uint8_t* row, int b, int l,
       (static_cast<std::uint32_t>(block[2 + 2 * l]) << 16);
 }
 
+__device__ __forceinline__ std::uint32_t LoadCode(const std::uint8_t* row,
+                                                  int b, int l) {
+  const auto* block = reinterpret_cast<const std::uint16_t*>(
+      row + static_cast<std::size_t>(b) * kTrellisBlockBytes);
+  return static_cast<std::uint32_t>(block[1 + 2 * l]) |
+      (static_cast<std::uint32_t>(block[2 + 2 * l]) << 16);
+}
+
 __device__ __forceinline__ float SumLanes(float v, int width) {
   for (int offset = width / 2; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
@@ -950,13 +958,16 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         const int seg = task & 7;
         const auto* rowp =
             matrix + static_cast<std::size_t>(row_base + row) * kRowBytes;
-        float d;
         std::uint32_t code;
-        LoadLane(rowp, b, seg, d, code);
+        if (seg == 0) {
+          float d;
+          LoadLane(rowp, b, seg, d, code);
+          s_d[row] = d;
+        } else {
+          code = LoadCode(rowp, b, seg);
+        }
         Half2 h[8];
         DecodeLane(code, lut, h);
-        if (seg == 0)
-          s_d[row] = d;
         auto* dst = reinterpret_cast<Half2*>(&s_w[row][seg * 16]);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -1097,13 +1108,16 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
         const int seg = task & 7;
         const auto* rowp =
             matrix + static_cast<std::size_t>(row_base + row) * kRowBytes;
-        float d;
         std::uint32_t code;
-        LoadLane(rowp, b, seg, d, code);
+        if (seg == 0) {
+          float d;
+          LoadLane(rowp, b, seg, d, code);
+          s_d[row] = d;
+        } else {
+          code = LoadCode(rowp, b, seg);
+        }
         Half2 h[8];
         DecodeLane(code, lut, h);
-        if (seg == 0)
-          s_d[row] = d;
         auto* dst = reinterpret_cast<Half2*>(&s_w[row][seg * 16]);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
