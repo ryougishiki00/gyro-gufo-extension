@@ -1083,7 +1083,7 @@ bool TrellisDownVecBucketed(const void* w, const float* x,
     return false;
   }
   const dim3 grid(m / kRows, num_experts);
-  hipLaunchKernelGGL((TrellisDownBucketKernel<640, kRowsPerWave, 16>), grid,
+  hipLaunchKernelGGL((TrellisDownBucketKernel<640, kRowsPerWave, 24>), grid,
                      dim3(kBlockThreads), 0, stream,
                      static_cast<const std::uint8_t*>(w), x, signs, codebook,
                      sorted, offsets, out, m, expert_stride);
