@@ -112,6 +112,59 @@ __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 
+/// Accumulate one 64-token tile through the 128x64 WMMA layout: eight K
+/// slices of 16, then the TQ2 block scale for every output row.
+__device__ __forceinline__ void WmmaAccumulateTile(
+    const __half* s_w, const __half* s_act, const float* s_d, int rg, int ct,
+    int sub, int half_id, v8f* acc) {
+  constexpr int kLdsStride = 144;
+  const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  v8f pl[2][2];
+#pragma unroll
+  for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc)
+      pl[rr][cc] = zero;
+  }
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    v16h a[2];
+    v16h bv[2];
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr)
+      __builtin_memcpy(
+          &a[rr],
+          s_w + (rg * 32 + rr * 16 + sub) * kLdsStride + q * 16,
+          sizeof(v16h));
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc)
+      __builtin_memcpy(
+          &bv[cc],
+          s_act + (ct * 32 + cc * 16 + sub) * kLdsStride + q * 16,
+          sizeof(v16h));
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+      for (int cc = 0; cc < 2; ++cc)
+        pl[rr][cc] = Wmma(a[rr], bv[cc], pl[rr][cc]);
+    }
+  }
+#pragma unroll
+  for (int rr = 0; rr < 2; ++rr) {
+    float drow[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      drow[i] = s_d[rg * 32 + rr * 16 + 2 * i + half_id];
+#pragma unroll
+    for (int cc = 0; cc < 2; ++cc) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        acc[rr * 2 + cc][i] =
+            __builtin_fmaf(drow[i], pl[rr][cc][i], acc[rr * 2 + cc][i]);
+    }
+  }
+}
+
 /// Routing entries a grouped block copies to LDS: tokens * used for the
 /// gate/up projection, the slots for the down projection.
 constexpr std::uint32_t kMaxGroupSlots = 512;
@@ -864,31 +917,19 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
   __syncthreads();
   const std::uint32_t* lut = s_lut;
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-  for (std::uint32_t t0 = 0; t0 < total; t0 += 64) {
-    v8f acc[2][2];
+  for (std::uint32_t t0 = 0; t0 < total; t0 += 128) {
+    const bool second = t0 + 64 < total;
+    v8f acc[2][2][2];
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
+    for (int ti = 0; ti < 2; ++ti) {
 #pragma unroll
-      for (int cc = 0; cc < 2; ++cc)
-        acc[rr][cc] = zero;
+      for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc)
+          acc[ti][rr][cc] = zero;
+      }
     }
     for (int b = 0; b < kBlocks; ++b) {
-      for (int idx = tid; idx < 64 * 16; idx += 256) {
-        const int tok = idx >> 4;
-        const int seg = idx & 15;
-        auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
-        uint4 val = make_uint4(0U, 0U, 0U, 0U);
-        const std::uint32_t pos = t0 + static_cast<std::uint32_t>(tok);
-        if (pos < total) {
-          const std::int32_t slot = sorted[begin + pos];
-          const std::uint32_t token = static_cast<std::uint32_t>(slot) / used;
-          const auto* src = reinterpret_cast<const uint4*>(
-              x_rot + static_cast<std::size_t>(token) * K +
-              static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
-          val = *src;
-        }
-        *dst = val;
-      }
       for (int task = tid; task < 128 * 8; task += 256) {
         const int row = task >> 3;
         const int seg = task & 7;
@@ -906,64 +947,71 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         for (int i = 0; i < 8; ++i)
           dst[i] = h[i];
       }
-      __syncthreads();
-      v8f pl[2][2];
-#pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc)
-          pl[rr][cc] = zero;
-      }
-#pragma unroll
-      for (int q = 0; q < 8; ++q) {
-        v16h a[2];
-        v16h bv[2];
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr)
-          __builtin_memcpy(
-              &a[rr], &s_w[rg * 32 + rr * 16 + sub][q * 16], sizeof(v16h));
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc)
-          __builtin_memcpy(
-              &bv[cc],
-              &s_act[ct * 32 + cc * 16 + sub][q * 16], sizeof(v16h));
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-#pragma unroll
-          for (int cc = 0; cc < 2; ++cc)
-            pl[rr][cc] = Wmma(a[rr], bv[cc], pl[rr][cc]);
+      for (int idx = tid; idx < 64 * 16; idx += 256) {
+        const int tok = idx >> 4;
+        const int seg = idx & 15;
+        auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
+        uint4 val = make_uint4(0U, 0U, 0U, 0U);
+        const std::uint32_t pos = t0 + static_cast<std::uint32_t>(tok);
+        if (pos < total) {
+          const std::int32_t slot = sorted[begin + pos];
+          const std::uint32_t token = static_cast<std::uint32_t>(slot) / used;
+          const auto* src = reinterpret_cast<const uint4*>(
+              x_rot + static_cast<std::size_t>(token) * K +
+              static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
+          val = *src;
         }
-      }
-#pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-        float drow[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          drow[i] = s_d[rg * 32 + rr * 16 + 2 * i + half_id];
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc) {
-#pragma unroll
-          for (int i = 0; i < 8; ++i)
-            acc[rr][cc][i] =
-                __builtin_fmaf(drow[i], pl[rr][cc][i], acc[rr][cc][i]);
-        }
+        *dst = val;
       }
       __syncthreads();
+      WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
+                         half_id, &acc[0][0][0]);
+      __syncthreads();
+      if (second) {
+        for (int idx = tid; idx < 64 * 16; idx += 256) {
+          const int tok = idx >> 4;
+          const int seg = idx & 15;
+          auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
+          uint4 val = make_uint4(0U, 0U, 0U, 0U);
+          const std::uint32_t pos =
+              t0 + 64 + static_cast<std::uint32_t>(tok);
+          if (pos < total) {
+            const std::int32_t slot = sorted[begin + pos];
+            const std::uint32_t token =
+                static_cast<std::uint32_t>(slot) / used;
+            const auto* src = reinterpret_cast<const uint4*>(
+                x_rot + static_cast<std::size_t>(token) * K +
+                static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
+            val = *src;
+          }
+          *dst = val;
+        }
+        __syncthreads();
+        WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
+                           half_id, &acc[1][0][0]);
+        __syncthreads();
+      }
     }
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
+    for (int ti = 0; ti < 2; ++ti) {
+      if (ti == 1 && !second)
+        break;
 #pragma unroll
-      for (int cc = 0; cc < 2; ++cc) {
-        const int pos = static_cast<int>(t0) + ct * 32 + cc * 16 + sub;
-        if (pos < static_cast<int>(total)) {
-          const std::int32_t slot = sorted[begin + pos];
-          float* base = out + static_cast<std::size_t>(slot) * m;
+      for (int rr = 0; rr < 2; ++rr) {
 #pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const std::uint32_t row =
-                row_base + rg * 32 + rr * 16 + 2 * i + half_id;
-            const float v = acc[rr][cc][i];
-            base[row] = std::isfinite(v) ? v : 0.0F;
+        for (int cc = 0; cc < 2; ++cc) {
+          const int pos = static_cast<int>(t0) + ti * 64 + ct * 32 + cc * 16 +
+                          sub;
+          if (pos < static_cast<int>(total)) {
+            const std::int32_t slot = sorted[begin + pos];
+            float* base = out + static_cast<std::size_t>(slot) * m;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const std::uint32_t row =
+                  row_base + rg * 32 + rr * 16 + 2 * i + half_id;
+              const float v = acc[ti][rr][cc][i];
+              base[row] = std::isfinite(v) ? v : 0.0F;
+            }
           }
         }
       }
@@ -1013,30 +1061,19 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
   __syncthreads();
   const std::uint32_t* lut = s_lut;
   const v8f zero{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-  for (std::uint32_t t0 = 0; t0 < total; t0 += 64) {
-    v8f acc[2][2];
+  for (std::uint32_t t0 = 0; t0 < total; t0 += 128) {
+    const bool second = t0 + 64 < total;
+    v8f acc[2][2][2];
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
+    for (int ti = 0; ti < 2; ++ti) {
 #pragma unroll
-      for (int cc = 0; cc < 2; ++cc)
-        acc[rr][cc] = zero;
+      for (int rr = 0; rr < 2; ++rr) {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc)
+          acc[ti][rr][cc] = zero;
+      }
     }
     for (int b = 0; b < kBlocks; ++b) {
-      for (int idx = tid; idx < 64 * 16; idx += 256) {
-        const int tok = idx >> 4;
-        const int seg = idx & 15;
-        auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
-        uint4 val = make_uint4(0U, 0U, 0U, 0U);
-        const std::uint32_t pos = t0 + static_cast<std::uint32_t>(tok);
-        if (pos < total) {
-          const std::int32_t slot = sorted[begin + pos];
-          const auto* src = reinterpret_cast<const uint4*>(
-              x_rot + static_cast<std::size_t>(slot) * K +
-              static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
-          val = *src;
-        }
-        *dst = val;
-      }
       for (int task = tid; task < 128 * 8; task += 256) {
         const int row = task >> 3;
         const int seg = task & 7;
@@ -1054,64 +1091,68 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
         for (int i = 0; i < 8; ++i)
           dst[i] = h[i];
       }
-      __syncthreads();
-      v8f pl[2][2];
-#pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc)
-          pl[rr][cc] = zero;
-      }
-#pragma unroll
-      for (int q = 0; q < 8; ++q) {
-        v16h a[2];
-        v16h bv[2];
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr)
-          __builtin_memcpy(
-              &a[rr], &s_w[rg * 32 + rr * 16 + sub][q * 16], sizeof(v16h));
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc)
-          __builtin_memcpy(
-              &bv[cc],
-              &s_act[ct * 32 + cc * 16 + sub][q * 16], sizeof(v16h));
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-#pragma unroll
-          for (int cc = 0; cc < 2; ++cc)
-            pl[rr][cc] = Wmma(a[rr], bv[cc], pl[rr][cc]);
+      for (int idx = tid; idx < 64 * 16; idx += 256) {
+        const int tok = idx >> 4;
+        const int seg = idx & 15;
+        auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
+        uint4 val = make_uint4(0U, 0U, 0U, 0U);
+        const std::uint32_t pos = t0 + static_cast<std::uint32_t>(tok);
+        if (pos < total) {
+          const std::int32_t slot = sorted[begin + pos];
+          const auto* src = reinterpret_cast<const uint4*>(
+              x_rot + static_cast<std::size_t>(slot) * K +
+              static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
+          val = *src;
         }
-      }
-#pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-        float drow[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          drow[i] = s_d[rg * 32 + rr * 16 + 2 * i + half_id];
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc) {
-#pragma unroll
-          for (int i = 0; i < 8; ++i)
-            acc[rr][cc][i] =
-                __builtin_fmaf(drow[i], pl[rr][cc][i], acc[rr][cc][i]);
-        }
+        *dst = val;
       }
       __syncthreads();
+      WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
+                         half_id, &acc[0][0][0]);
+      __syncthreads();
+      if (second) {
+        for (int idx = tid; idx < 64 * 16; idx += 256) {
+          const int tok = idx >> 4;
+          const int seg = idx & 15;
+          auto* dst = reinterpret_cast<uint4*>(&s_act[tok][seg * 8]);
+          uint4 val = make_uint4(0U, 0U, 0U, 0U);
+          const std::uint32_t pos =
+              t0 + 64 + static_cast<std::uint32_t>(tok);
+          if (pos < total) {
+            const std::int32_t slot = sorted[begin + pos];
+            const auto* src = reinterpret_cast<const uint4*>(
+                x_rot + static_cast<std::size_t>(slot) * K +
+                static_cast<std::size_t>(b) * kTrellisBlock + seg * 8);
+            val = *src;
+          }
+          *dst = val;
+        }
+        __syncthreads();
+        WmmaAccumulateTile(&s_w[0][0], &s_act[0][0], &s_d[0], rg, ct, sub,
+                           half_id, &acc[1][0][0]);
+        __syncthreads();
+      }
     }
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
+    for (int ti = 0; ti < 2; ++ti) {
+      if (ti == 1 && !second)
+        break;
 #pragma unroll
-      for (int cc = 0; cc < 2; ++cc) {
-        const int pos = static_cast<int>(t0) + ct * 32 + cc * 16 + sub;
-        if (pos < static_cast<int>(total)) {
-          const std::int32_t slot = sorted[begin + pos];
-          float* base = out + static_cast<std::size_t>(slot) * m;
+      for (int rr = 0; rr < 2; ++rr) {
 #pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const std::uint32_t row =
-                row_base + rg * 32 + rr * 16 + 2 * i + half_id;
-            const float v = acc[rr][cc][i];
-            base[row] = std::isfinite(v) ? v : 0.0F;
+        for (int cc = 0; cc < 2; ++cc) {
+          const int pos = static_cast<int>(t0) + ti * 64 + ct * 32 + cc * 16 +
+                          sub;
+          if (pos < static_cast<int>(total)) {
+            const std::int32_t slot = sorted[begin + pos];
+            float* base = out + static_cast<std::size_t>(slot) * m;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const std::uint32_t row =
+                  row_base + rg * 32 + rr * 16 + 2 * i + half_id;
+              const float v = acc[ti][rr][cc][i];
+              base[row] = std::isfinite(v) ? v : 0.0F;
+            }
           }
         }
       }
