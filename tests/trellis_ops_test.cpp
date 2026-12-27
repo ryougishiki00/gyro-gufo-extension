@@ -333,8 +333,93 @@ int main() {
     throw std::runtime_error("WMMA and vector down outputs disagree");
   std::cout << "WMMA down vs vector max diff " << dwm_vec_max << "\n";
 
+  // Large expert buckets (>128 slots per expert) exercise the two-token-tile
+  // WMMA path, including the second 64-token tile and more than one 128-token
+  // outer iteration.
+  constexpr std::uint32_t kLargeTokens = 70;
+  constexpr std::uint32_t kLargeUsed = 8;
+  constexpr std::uint32_t kLargeSlots = kLargeTokens * kLargeUsed;
+  std::vector<std::int32_t> ids_large(kLargeSlots);
+  for (std::uint32_t s = 0; s < kLargeSlots; ++s)
+    ids_large[s] = static_cast<std::int32_t>(s % kExperts);
+  auto* ids_large_d = arena.Upload(ids_large);
+  auto* offsets_large_d =
+      arena.Upload(std::vector<std::int32_t>(kExperts + 1));
+  auto* sorted_large_d = arena.Upload(std::vector<std::int32_t>(kLargeSlots));
+  if (!q::TrellisBucket(ids_large_d, kLargeSlots,
+                        static_cast<std::uint32_t>(kExperts), offsets_large_d,
+                        sorted_large_d, kLargeSlots, stream))
+    throw std::runtime_error("large bucket sort was rejected");
+  auto x_large = MakeRows(kLargeTokens, kHidden, 61);
+  auto* x_large_d = arena.Upload(x_large);
+  auto* xr_large_d =
+      arena.Upload(std::vector<__half>(kLargeTokens * kHidden));
+  q::TrellisRotateRows(x_large_d, nullptr, xr_large_d, sh_d, kLargeTokens,
+                       kHidden, stream);
+  std::vector<float> gate_large_v(kLargeSlots * kFfn, -1.0F);
+  std::vector<float> up_large_v(kLargeSlots * kFfn, -1.0F);
+  std::vector<float> gate_large_wm(kLargeSlots * kFfn, -1.0F);
+  std::vector<float> up_large_wm(kLargeSlots * kFfn, -1.0F);
+  auto* gate_lv_d = arena.Upload(gate_large_v);
+  auto* up_lv_d = arena.Upload(up_large_v);
+  auto* gate_lw_d = arena.Upload(gate_large_wm);
+  auto* up_lw_d = arena.Upload(up_large_wm);
+  if (!q::TrellisGatedProjBucketed(
+          gate_d, up_d, xr_large_d, cb_d, sorted_large_d, offsets_large_d,
+          kExperts, gate_lv_d, up_lv_d, kFfn, kHidden, kLargeTokens,
+          kLargeUsed, stream))
+    throw std::runtime_error("large bucketed gated projection was rejected");
+  if (!q::TrellisGatedProjBucketedWmma(
+          gate_d, up_d, xr_large_d, cb_d, sorted_large_d, offsets_large_d,
+          kExperts, gate_lw_d, up_lw_d, kFfn, kHidden, kLargeTokens,
+          kLargeUsed, stream))
+    throw std::runtime_error("large WMMA gated projection was rejected");
+  auto g_lv = Download(gate_lv_d, gate_large_v.size());
+  auto u_lv = Download(up_lv_d, up_large_v.size());
+  auto g_lw = Download(gate_lw_d, gate_large_wm.size());
+  auto u_lw = Download(up_lw_d, up_large_wm.size());
+  double large_gate_diff = 0.0;
+  double large_up_diff = 0.0;
+  for (std::size_t i = 0; i < g_lv.size(); ++i) {
+    large_gate_diff = std::max(
+        large_gate_diff, static_cast<double>(std::fabs(g_lv[i] - g_lw[i])));
+    large_up_diff = std::max(
+        large_up_diff, static_cast<double>(std::fabs(u_lv[i] - u_lw[i])));
+  }
+  if (large_gate_diff > 1e-4 || large_up_diff > 1e-4)
+    throw std::runtime_error("large WMMA and vector gate/up outputs disagree");
+
+  const auto act_large = MakeRows(kLargeSlots, kFfn, 67);
+  auto* act_large_d = arena.Upload(act_large);
+  auto* act_large_rot_d =
+      arena.Upload(std::vector<__half>(kLargeSlots * kFfn));
+  q::TrellisRotateRows(act_large_d, nullptr, act_large_rot_d, sf_d, kLargeSlots,
+                       kFfn, stream);
+  std::vector<float> down_large_v(kLargeSlots * kDownRows, -1.0F);
+  std::vector<float> down_large_wm(kLargeSlots * kDownRows, -1.0F);
+  auto* down_lv_d = arena.Upload(down_large_v);
+  auto* down_lw_d = arena.Upload(down_large_wm);
+  if (!q::TrellisDownVecBucketed(
+          down_d, act_large_d, sf_d, cb_d, sorted_large_d, offsets_large_d,
+          kExperts, down_lv_d, kDownRows, kFfn, kLargeSlots, stream))
+    throw std::runtime_error("large bucketed down projection was rejected");
+  if (!q::TrellisDownWmmaBucketed(
+          down_d, act_large_rot_d, cb_d, sorted_large_d, offsets_large_d,
+          kExperts, down_lw_d, kDownRows, kFfn, kLargeSlots, stream))
+    throw std::runtime_error("large WMMA down projection was rejected");
+  auto d_lv = Download(down_lv_d, down_large_v.size());
+  auto d_lw = Download(down_lw_d, down_large_wm.size());
+  double large_down_diff = 0.0;
+  for (std::size_t i = 0; i < d_lv.size(); ++i)
+    large_down_diff = std::max(
+        large_down_diff, static_cast<double>(std::fabs(d_lv[i] - d_lw[i])));
+  if (large_down_diff > 1e-4)
+    throw std::runtime_error("large WMMA and vector down outputs disagree");
+  std::cout << "large buckets: gate " << large_gate_diff << " up "
+            << large_up_diff << " down " << large_down_diff << "\n";
+
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
   std::cout << "PASS: TQ2_T gate/up and down kernels match the scalar codec on "
-            << prop.gcnArchName << " (flat and bucketed paths)\n";
+            << prop.gcnArchName << " (flat, bucketed and large-bucket paths)\n";
   return 0;
 }
