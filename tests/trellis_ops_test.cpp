@@ -67,19 +67,20 @@ struct Weights {
 };
 
 Weights MakeWeights(std::size_t experts, std::size_t rows, std::size_t k,
-                    std::uint32_t seed) {
+                    std::uint32_t seed, int type = TQ_TYPE_TQ2_T) {
   Weights w;
   const std::size_t blocks = experts * rows * (k / TQ_BLOCK);
-  w.bytes.resize(blocks * 34);
+  const std::size_t block_bytes = tq_block_bytes(type);
+  w.bytes.resize(blocks * block_bytes);
   for (std::size_t b = 0; b < blocks; ++b) {
     const std::uint16_t d = tq_fp32_to_fp16(0.02F + 0.03F *
         static_cast<float>(Next(&seed) & 0xFFFFU) / 65535.0F);
-    std::memcpy(w.bytes.data() + b * 34, &d, 2);
-    for (int i = 0; i < 32; ++i)
-      w.bytes[b * 34 + 2 + i] = static_cast<std::uint8_t>(Next(&seed));
+    std::memcpy(w.bytes.data() + b * block_bytes, &d, 2);
+    for (std::size_t i = 0; i + 2 < block_bytes; ++i)
+      w.bytes[b * block_bytes + 2 + i] = static_cast<std::uint8_t>(Next(&seed));
   }
   w.rows.resize(experts * rows * k);
-  if (tq_dequantize_row(TQ_TYPE_TQ2_T, w.bytes.data(), w.rows.data(),
+  if (tq_dequantize_row(type, w.bytes.data(), w.rows.data(),
                         static_cast<std::int64_t>(w.rows.size())) != 0)
     throw std::runtime_error("reference decode failed");
   return w;
@@ -128,6 +129,152 @@ void CheckClose(double got, double want, const char* what) {
     throw std::runtime_error(std::string("mismatch in ") + what +
                              ": got " + std::to_string(got) + " want " +
                              std::to_string(want));
+}
+
+void TestTqp6() {
+  constexpr std::size_t kExperts = 2;
+  constexpr std::uint32_t kHidden = 2560;
+  constexpr std::uint32_t kFfn = 640;
+  constexpr std::uint32_t kDownRows = 256;
+  constexpr std::uint32_t kTokens = 40;
+  constexpr std::uint32_t kUsed = 4;
+  constexpr std::uint32_t kSlots = kTokens * kUsed;
+
+  Arena arena;
+  const auto gate_w =
+      MakeWeights(kExperts, kFfn, kHidden, 101, TQ_TYPE_TQP6);
+  const auto up_w = MakeWeights(kExperts, kFfn, kHidden, 103, TQ_TYPE_TQP6);
+  const auto down_w =
+      MakeWeights(kExperts, kDownRows, kFfn, 107, TQ_TYPE_TQP6);
+  const auto signs_h = MakeSigns(kHidden, 109);
+  const auto signs_f = MakeSigns(kFfn, 113);
+  const auto x = MakeRows(kTokens, kHidden, 127);
+  const auto xr = Rotate(x, kHidden, signs_h);
+  std::vector<std::int32_t> ids(kSlots);
+  for (std::uint32_t s = 0; s < kSlots; ++s)
+    ids[s] = static_cast<std::int32_t>(s % kExperts);
+
+  auto* gate_d = arena.Upload(gate_w.bytes);
+  auto* up_d = arena.Upload(up_w.bytes);
+  auto* down_d = arena.Upload(down_w.bytes);
+  auto* x_d = arena.Upload(x);
+  auto* ids_d = arena.Upload(ids);
+  auto* sh_d = arena.Upload(signs_h);
+  auto* sf_d = arena.Upload(signs_f);
+  auto* cb_d = arena.Upload(std::vector<std::uint32_t>(
+      reinterpret_cast<const std::uint32_t*>(tq_codebook_f16),
+      reinterpret_cast<const std::uint32_t*>(tq_codebook_f16) +
+          2 * TQ_CB_SIZE / 2));
+
+  std::vector<float> gate_out(kSlots * kFfn, -1.0F);
+  std::vector<float> up_out(kSlots * kFfn, -1.0F);
+  auto* gate_o = arena.Upload(gate_out);
+  auto* up_o = arena.Upload(up_out);
+  hipStream_t stream = nullptr;
+  CheckHip(hipStreamCreate(&stream), "hipStreamCreate");
+  if (!q::TrellisGatedProj(gate_d, up_d, x_d, sh_d, cb_d, ids_d, gate_o, up_o,
+                           kFfn, kHidden, kTokens, kUsed, stream, true))
+    throw std::runtime_error("TQP6 gated projection was rejected");
+  auto g = Download(gate_o, gate_out.size());
+  auto u = Download(up_o, up_out.size());
+  for (std::uint32_t s = 0; s < kSlots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (std::uint32_t r = 0; r < kFfn; r += 32) {
+      CheckClose(g[s * kFfn + r],
+                 Dot(gate_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "TQP6 gate output");
+      CheckClose(u[s * kFfn + r],
+                 Dot(up_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "TQP6 up output");
+    }
+  }
+
+  auto* offsets_d = arena.Upload(std::vector<std::int32_t>(kExperts + 1));
+  auto* sorted_d = arena.Upload(std::vector<std::int32_t>(kSlots));
+  if (!q::TrellisBucket(ids_d, kSlots, kExperts, offsets_d, sorted_d, kSlots,
+                        stream))
+    throw std::runtime_error("TQP6 bucket sort was rejected");
+  auto* xr_d = arena.Upload(std::vector<__half>(kTokens * kHidden));
+  q::TrellisRotateRows(x_d, nullptr, xr_d, sh_d, kTokens, kHidden, stream);
+  std::vector<float> gb_v(kSlots * kFfn, -1.0F);
+  std::vector<float> ub_v(kSlots * kFfn, -1.0F);
+  std::vector<float> gw_v(kSlots * kFfn, -1.0F);
+  std::vector<float> uw_v(kSlots * kFfn, -1.0F);
+  auto* gb_d = arena.Upload(gb_v);
+  auto* ub_d = arena.Upload(ub_v);
+  auto* gw_d = arena.Upload(gw_v);
+  auto* uw_d = arena.Upload(uw_v);
+  if (!q::TrellisGatedProjBucketed(
+          gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gb_d, ub_d,
+          kFfn, kHidden, kTokens, kUsed, stream, true))
+    throw std::runtime_error("TQP6 bucketed gated projection was rejected");
+  if (!q::TrellisGatedProjBucketedWmma(
+          gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gw_d, uw_d,
+          kFfn, kHidden, kTokens, kUsed, stream, true))
+    throw std::runtime_error("TQP6 WMMA gated projection was rejected");
+  auto gb = Download(gb_d, gb_v.size());
+  auto ub = Download(ub_d, ub_v.size());
+  auto gw = Download(gw_d, gw_v.size());
+  auto uw = Download(uw_d, uw_v.size());
+  double gate_diff = 0.0;
+  double up_diff = 0.0;
+  double wm_gate_diff = 0.0;
+  double wm_up_diff = 0.0;
+  for (std::size_t i = 0; i < g.size(); ++i) {
+    gate_diff = std::max(gate_diff,
+                         static_cast<double>(std::fabs(gb[i] - g[i])));
+    up_diff = std::max(up_diff, static_cast<double>(std::fabs(ub[i] - u[i])));
+    wm_gate_diff = std::max(
+        wm_gate_diff, static_cast<double>(std::fabs(gw[i] - gb[i])));
+    wm_up_diff =
+        std::max(wm_up_diff, static_cast<double>(std::fabs(uw[i] - ub[i])));
+  }
+  if (gate_diff > 1e-4 || up_diff > 1e-4 || wm_gate_diff > 1e-4 ||
+      wm_up_diff > 1e-4)
+    throw std::runtime_error("TQP6 gate paths disagree");
+
+  const auto act = MakeRows(kSlots, kFfn, 131);
+  const auto act_rot = Rotate(act, kFfn, signs_f);
+  auto* act_d = arena.Upload(act);
+  auto* act_rot_d = arena.Upload(std::vector<__half>(kSlots * kFfn));
+  q::TrellisRotateRows(act_d, nullptr, act_rot_d, sf_d, kSlots, kFfn, stream);
+  std::vector<float> down_v(kSlots * kDownRows, -1.0F);
+  std::vector<float> down_wm(kSlots * kDownRows, -1.0F);
+  auto* down_v_d = arena.Upload(down_v);
+  auto* down_wm_d = arena.Upload(down_wm);
+  if (!q::TrellisDownVec(down_d, act_d, sf_d, cb_d, ids_d, down_v_d, kDownRows,
+                         kFfn, kSlots, 1, stream, true))
+    throw std::runtime_error("TQP6 down vector projection was rejected");
+  if (!q::TrellisDownWmmaBucketed(
+          down_d, act_rot_d, cb_d, sorted_d, offsets_d, kExperts, down_wm_d,
+          kDownRows, kFfn, kSlots, stream, true))
+    throw std::runtime_error("TQP6 WMMA down projection was rejected");
+  auto dv = Download(down_v_d, down_v.size());
+  auto dw = Download(down_wm_d, down_wm.size());
+  double down_diff = 0.0;
+  double wm_down_diff = 0.0;
+  for (std::size_t i = 0; i < dv.size(); ++i) {
+    down_diff =
+        std::max(down_diff, static_cast<double>(std::fabs(dv[i] - dw[i])));
+  }
+  for (std::size_t s = 0; s < kSlots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (std::uint32_t r = 0; r < kDownRows; r += 32) {
+      CheckClose(dv[s * kDownRows + r],
+                 Dot(down_w.rows.data() + (e * kDownRows + r) * kFfn,
+                     act_rot.data() + s * kFfn, kFfn),
+                 "TQP6 down output");
+    }
+  }
+  if (down_diff > 1e-4)
+    throw std::runtime_error("TQP6 down WMMA and vector disagree");
+  (void)wm_down_diff;
+  std::cout << "TQP6: gate " << gate_diff << " up " << up_diff
+            << " wmma gate " << wm_gate_diff << " wmma up " << wm_up_diff
+            << " down " << down_diff << "\n";
+  CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
 }
 
 }  // namespace
@@ -418,8 +565,9 @@ int main() {
   std::cout << "large buckets: gate " << large_gate_diff << " up "
             << large_up_diff << " down " << large_down_diff << "\n";
 
+  TestTqp6();
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
-  std::cout << "PASS: TQ2_T gate/up and down kernels match the scalar codec on "
+  std::cout << "PASS: TQ2_T/TQP6 gate/up and down kernels match the scalar codec on "
             << prop.gcnArchName << " (flat, bucketed and large-bucket paths)\n";
   return 0;
 }
