@@ -296,6 +296,8 @@ int main() {
     wm_vec_max = std::max(wm_vec_max,
                           static_cast<double>(std::fabs(uwm[i] - ub[i])));
   }
+  if (wm_vec_max > 1e-4)
+    throw std::runtime_error("WMMA and vector gate outputs disagree");
   std::cout << "WMMA max abs error " << wm_max_abs << " normalized "
             << wm_max_norm << " vs vector " << wm_vec_max << "\n";
 
