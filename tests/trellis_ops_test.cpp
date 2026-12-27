@@ -296,6 +296,8 @@ int main() {
     wm_vec_max = std::max(wm_vec_max,
                           static_cast<double>(std::fabs(uwm[i] - ub[i])));
   }
+  if (wm_vec_max > 1e-4)
+    throw std::runtime_error("WMMA and vector gate outputs disagree");
   std::cout << "WMMA max abs error " << wm_max_abs << " normalized "
             << wm_max_norm << " vs vector " << wm_vec_max << "\n";
 
@@ -313,6 +315,23 @@ int main() {
                  "bucketed down output");
     }
   }
+
+  auto* act_rot_d = arena.Upload(std::vector<__half>(kSlots * kFfn));
+  q::TrellisRotateRows(act_d, nullptr, act_rot_d, sf_d, kSlots, kFfn, stream);
+  std::vector<float> down_wm(kSlots * kDownRows, -1.0F);
+  auto* down_wm_d = arena.Upload(down_wm);
+  if (!q::TrellisDownWmmaBucketed(
+          down_d, act_rot_d, cb_d, sorted_d, offsets_d, kExperts, down_wm_d,
+          kDownRows, kFfn, kSlots, stream))
+    throw std::runtime_error("WMMA bucketed down was rejected");
+  auto dwm = Download(down_wm_d, down_wm.size());
+  double dwm_vec_max = 0.0;
+  for (std::size_t i = 0; i < dwm.size(); ++i)
+    dwm_vec_max =
+        std::max(dwm_vec_max, static_cast<double>(std::fabs(dwm[i] - db[i])));
+  if (dwm_vec_max > 1e-4)
+    throw std::runtime_error("WMMA and vector down outputs disagree");
+  std::cout << "WMMA down vs vector max diff " << dwm_vec_max << "\n";
 
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
   std::cout << "PASS: TQ2_T gate/up and down kernels match the scalar codec on "
