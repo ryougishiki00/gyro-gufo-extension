@@ -567,7 +567,7 @@ int main() {
   TestTqp(6, TQ_TYPE_TQP6, "TQP6");
   TestTqp(7, TQ_TYPE_TQP7, "TQP7");
   CheckHip(hipStreamDestroy(stream), "hipStreamDestroy");
-  std::cout << "PASS: TQ2_T/TQP6 gate/up and down kernels match the scalar codec on "
+  std::cout << "PASS: TQ2_T/TQP5/TQP6/TQP7 gate/up and down kernels match the scalar codec on "
             << prop.gcnArchName << " (flat, bucketed and large-bucket paths)\n";
   return 0;
 }
