@@ -260,6 +260,30 @@ int main() {
     }
   }
 
+  std::vector<float> gate_wm(kSlots * kFfn, -1.0F);
+  std::vector<float> up_wm(kSlots * kFfn, -1.0F);
+  auto* gate_wm_d = arena.Upload(gate_wm);
+  auto* up_wm_d = arena.Upload(up_wm);
+  if (!q::TrellisGatedProjBucketedWmma(
+          gate_d, up_d, xr_d, cb_d, sorted_d, offsets_d, kExperts, gate_wm_d,
+          up_wm_d, kFfn, kHidden, kTokens, kUsed, stream))
+    throw std::runtime_error("WMMA bucketed gated projection was rejected");
+  auto gwm = Download(gate_wm_d, gate_wm.size());
+  auto uwm = Download(up_wm_d, up_wm.size());
+  for (std::size_t s = 0; s < kSlots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (std::uint32_t r = 0; r < kFfn; ++r) {
+      CheckClose(gwm[s * kFfn + r],
+                 Dot(gate_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "WMMA gate output");
+      CheckClose(uwm[s * kFfn + r],
+                 Dot(up_w.rows.data() + (e * kFfn + r) * kHidden,
+                     xr.data() + (s / kUsed) * kHidden, kHidden),
+                 "WMMA up output");
+    }
+  }
+
   if (!q::TrellisDownVecBucketed(
           down_d, act_d, sf_d, cb_d, sorted_d, offsets_d, kExperts, down_b_d,
           kDownRows, kFfn, kSlots, stream))

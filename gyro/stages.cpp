@@ -214,7 +214,7 @@ private:
                                num_experts_, offsets_, sorted_, max_slots_,
                                ctx.stream))
         return Fail(ctx, "Gyro prefill bucket failed");
-      if (!rocm::TrellisGatedProjBucketed(
+      if (!rocm::TrellisGatedProjBucketedWmma(
               gate.data(), up.data(), rotated_, codebook_, sorted_, offsets_,
               num_experts_, jobs[0].out, jobs[1].out, m, k, in.rows, used,
               ctx.stream))

@@ -74,6 +74,16 @@ bool TrellisGatedProjBucketed(
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
     std::uint32_t used, hipStream_t stream);
 
+/// WMMA variant of TrellisGatedProjBucketed: 128 weight rows x 64 tokens per
+/// block, F16 weights decoded into LDS and F16 WMMA over 16x16 tiles. Requires
+/// m % 128 == 0 and k == 2560.
+bool TrellisGatedProjBucketedWmma(
+    const void* gate, const void* up, const __half* x_rot,
+    const std::uint32_t* codebook, const std::int32_t* sorted,
+    const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
+    float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
+    std::uint32_t used, hipStream_t stream);
+
 /// Expert-bucketed routed down projection for full prefill batches: each
 /// block owns one expert and a row tile, and walks its sorted slot rows in
 /// G-slot groups. `rows` is the number of independent slot rows.
