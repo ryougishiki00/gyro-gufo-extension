@@ -121,7 +121,7 @@ public:
                     fn::UploadContext& up) override {
     (void)hint;
     const auto* format = FormatOf(t.format_state);
-    if (format == nullptr || !IsTQ2T(t.type)) {
+    if (format == nullptr || !IsGyro(t.type)) {
       up.Fail("tensor " + std::string(t.name) + " has no Gyro format");
       return {};
     }

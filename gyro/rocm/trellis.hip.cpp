@@ -99,6 +99,74 @@ __device__ __forceinline__ void DecodeLane(std::uint32_t w,
   }
 }
 
+/// TQ2_T policy: 34-byte blocks, 4 steps per lane, two codebook pairs per
+/// step. The existing kernels are the TQ2_T implementation.
+struct Tq2Traits {
+  using Code = std::uint32_t;
+  static constexpr int kBlockBytes = kTrellisBlockBytes;
+
+  __device__ __forceinline__ static void LoadLane(const std::uint8_t* row,
+                                                  int b, int l, float& d,
+                                                  Code& code) {
+    ::gufo::ext::flash_next_gyro::rocm::LoadLane(row, b, l, d, code);
+  }
+  __device__ __forceinline__ static Code LoadCode(const std::uint8_t* row,
+                                                  int b, int l) {
+    return ::gufo::ext::flash_next_gyro::rocm::LoadCode(row, b, l);
+  }
+  __device__ __forceinline__ static void DecodeLane(Code code,
+                                                    const std::uint32_t* lut,
+                                                    Half2 out[8]) {
+    ::gufo::ext::flash_next_gyro::rocm::DecodeLane(code, lut, out);
+  }
+};
+
+/// TQP6 (the file's TQ3_0) policy: a 50-byte block is an F16 scale and 48
+/// code bytes holding 64 six-bit steps; each step has one 16-bit state and
+/// yields one codebook pair (two weights). Lane l owns steps 8l..8l+7, so
+/// its 16 weights are contiguous like TQ2_T's. The 8 states of a lane span
+/// 58 bits starting at byte 42-6l (circularly); an 8-byte window starting
+/// there carries all of them, with step i at bit offset (7-i)*6.
+struct Tqp6Traits {
+  using Code = std::uint64_t;
+  static constexpr int kBlockBytes = 50;
+
+  __device__ __forceinline__ static Code LoadCode(const std::uint8_t* row,
+                                                  int b, int l) {
+    const std::uint8_t* qs =
+        row + static_cast<std::size_t>(b) * kBlockBytes + 2;
+    const int i0 = 42 - 6 * l;
+    std::uint64_t bits = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      int index = i0 + j;
+      if (index >= 48)
+        index -= 48;
+      bits |= static_cast<std::uint64_t>(qs[index]) << (8 * j);
+    }
+    return bits;
+  }
+  __device__ __forceinline__ static void LoadLane(const std::uint8_t* row,
+                                                  int b, int l, float& d,
+                                                  Code& code) {
+    const auto* block = reinterpret_cast<const std::uint16_t*>(
+        row + static_cast<std::size_t>(b) * kBlockBytes);
+    d = __half2float(__ushort_as_half(block[0]));
+    code = LoadCode(row, b, l);
+  }
+  __device__ __forceinline__ static void DecodeLane(Code code,
+                                                    const std::uint32_t* lut,
+                                                    Half2 out[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t s =
+          static_cast<std::uint32_t>(code >> ((7 - i) * 6)) & 0xFFFFU;
+      const std::uint32_t x = (s & 0x7FFFU) * 0x9E3779B1U;
+      out[i] = __builtin_bit_cast(Half2, lut[x >> 21]);
+    }
+  }
+};
+
 /// Unscaled dot of decoded weights with sixteen activations, accumulated
 /// in F32 in weight order.
 __device__ __forceinline__ float Dot16(const Half2 w[8], const Half2 x[8]) {
@@ -274,7 +342,7 @@ __device__ __forceinline__ void FirstMembers(Group<G>& group,
 /// routed to it, G at a time: each weight is decoded once and dotted with
 /// all of their rotated rows; the other blocks of that expert exit. A
 /// token's sums keep the single-token order at any G.
-template<int K, int kRowsPerWave, int G>
+template<class Traits, int K, int kRowsPerWave, int G>
 __launch_bounds__(kBlockThreads) __global__
     void TrellisGatedVecKernel(const std::uint8_t* __restrict__ gate,
                                const std::uint8_t* __restrict__ up,
@@ -289,7 +357,7 @@ __launch_bounds__(kBlockThreads) __global__
   static_assert(K % 512 == 0 && kRowsPerWave % 2 == 0);
   constexpr int kUnits = K / 512;
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::size_t stride = expert_stride != 0
                                  ? expert_stride
                                  : static_cast<std::size_t>(m) * kRowBytes;
@@ -384,12 +452,12 @@ __launch_bounds__(kBlockThreads) __global__
               expert_offset +
               static_cast<std::size_t>(row0 + i + r) * kRowBytes;
           float d[2][kUnits];
-          std::uint32_t w[2][kUnits];
+          typename Traits::Code w[2][kUnits];
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
 #pragma unroll
             for (int j = 0; j < kUnits; ++j) {
-              LoadLane((p == 0 ? gate : up) + offset, lane_group + 4 * j, l,
+              Traits::LoadLane((p == 0 ? gate : up) + offset, lane_group + 4 * j, l,
                        d[p][j], w[p][j]);
             }
           }
@@ -399,7 +467,7 @@ __launch_bounds__(kBlockThreads) __global__
 #pragma unroll
             for (int j = 0; j < kUnits; ++j) {
               Half2 wv[8];
-              DecodeLane(w[p][j], lut, wv);
+              Traits::DecodeLane(w[p][j], lut, wv);
               acc = __builtin_fmaf(d[p][j], Dot16(wv, xr[j]), acc);
             }
             sums[r][p] = SumLanes(acc, 32);
@@ -417,7 +485,7 @@ __launch_bounds__(kBlockThreads) __global__
       }
       // Code words and scales of rows (row0 + i + r), gate (p = 0) and up.
       float d[2][2][kUnits];
-      std::uint32_t w[2][2][kUnits];
+      typename Traits::Code w[2][2][kUnits];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const std::size_t offset =
@@ -427,7 +495,7 @@ __launch_bounds__(kBlockThreads) __global__
           const std::uint8_t* row = (p == 0 ? gate : up) + offset;
 #pragma unroll
           for (int j = 0; j < kUnits; ++j) {
-            LoadLane(row, lane_group + 4 * j, l, d[r][p][j], w[r][p][j]);
+            Traits::LoadLane(row, lane_group + 4 * j, l, d[r][p][j], w[r][p][j]);
           }
         }
       }
@@ -439,7 +507,7 @@ __launch_bounds__(kBlockThreads) __global__
         for (int r = 0; r < 2; ++r) {
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
-            DecodeLane(w[r][p][j], lut, wv[r][p]);
+            Traits::DecodeLane(w[r][p][j], lut, wv[r][p]);
           }
         }
 #pragma unroll
@@ -498,7 +566,7 @@ __launch_bounds__(kBlockThreads) __global__
 /// group g takes code bytes 4l..4l+3 of every block of row (row + g). With
 /// G > 1 the block of the first slot routed to an expert serves every slot
 /// routed to it, G at a time, as in the gate/up kernel.
-template<int K, int kRowsPerWave, int G>
+template<class Traits, int K, int kRowsPerWave, int G>
 __launch_bounds__(kBlockThreads) __global__
     void TrellisDownVecKernel(const std::uint8_t* __restrict__ w,
                               const float* __restrict__ x,
@@ -509,7 +577,7 @@ __launch_bounds__(kBlockThreads) __global__
                               std::uint32_t slots, std::size_t expert_stride) {
   static_assert(K % kTrellisBlock == 0 && kRowsPerWave % 8 == 0);
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::size_t stride = expert_stride != 0
                                  ? expert_stride
                                  : static_cast<std::size_t>(m) * kRowBytes;
@@ -596,16 +664,16 @@ __launch_bounds__(kBlockThreads) __global__
               base + static_cast<std::size_t>(row0 + i + 4 * r + lane_group) *
                          kRowBytes;
           float d[kBlocks];
-          std::uint32_t code[kBlocks];
+          typename Traits::Code code[kBlocks];
 #pragma unroll
           for (int b = 0; b < kBlocks; ++b) {
-            LoadLane(row, b, l, d[b], code[b]);
+            Traits::LoadLane(row, b, l, d[b], code[b]);
           }
           float acc = 0.0F;
 #pragma unroll
           for (int b = 0; b < kBlocks; ++b) {
             Half2 wv[8];
-            DecodeLane(code[b], lut, wv);
+            Traits::DecodeLane(code[b], lut, wv);
             acc = __builtin_fmaf(d[b], Dot16(wv, xr[b]), acc);
           }
           sums[r] = SumLanes(acc, 8);
@@ -621,7 +689,7 @@ __launch_bounds__(kBlockThreads) __global__
         continue;
       }
       float d[2][kBlocks];
-      std::uint32_t code[2][kBlocks];
+      typename Traits::Code code[2][kBlocks];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const std::uint8_t* row =
@@ -629,7 +697,7 @@ __launch_bounds__(kBlockThreads) __global__
             static_cast<std::size_t>(row0 + i + 4 * r + lane_group) * kRowBytes;
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b) {
-          LoadLane(row, b, l, d[r][b], code[r][b]);
+          Traits::LoadLane(row, b, l, d[r][b], code[r][b]);
         }
       }
       float acc[G][2] = {};
@@ -638,7 +706,7 @@ __launch_bounds__(kBlockThreads) __global__
         Half2 wv[2][8];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-          DecodeLane(code[r][b], lut, wv[r]);
+          Traits::DecodeLane(code[r][b], lut, wv[r]);
         }
 #pragma unroll
         for (int g = 0; g < G; ++g) {
@@ -771,7 +839,7 @@ __launch_bounds__(512) __global__ void TrellisBucketKernel(
 /// Gate/up over one expert's bucket: blockIdx.y is the expert, blockIdx.x is
 /// the row tile. The bucket is walked in G token-slot groups; every weight
 /// row is decoded once per group and dotted with all G rotated input rows.
-template<int K, int kRowsPerWave, int G>
+template<class Traits, int K, int kRowsPerWave, int G>
 __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
     const std::uint8_t* __restrict__ gate,
     const std::uint8_t* __restrict__ up, const __half* __restrict__ x_rot,
@@ -783,7 +851,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
   static_assert(K % 512 == 0 && kRowsPerWave % 2 == 0);
   constexpr int kUnits = K / 512;
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::uint32_t expert = blockIdx.y;
   const std::int32_t begin = offsets[expert];
   const std::int32_t end = offsets[expert + 1];
@@ -820,7 +888,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
     __syncthreads();
     for (int i = 0; i < kRowsPerWave; i += 2) {
       float d[2][2][kUnits];
-      std::uint32_t w[2][2][kUnits];
+      typename Traits::Code w[2][2][kUnits];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const std::size_t offset =
@@ -831,7 +899,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
           const std::uint8_t* row = (p == 0 ? gate : up) + offset;
 #pragma unroll
           for (int j = 0; j < kUnits; ++j) {
-            LoadLane(row, lane_group + 4 * j, l, d[r][p][j], w[r][p][j]);
+            Traits::LoadLane(row, lane_group + 4 * j, l, d[r][p][j], w[r][p][j]);
           }
         }
       }
@@ -843,7 +911,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
         for (int r = 0; r < 2; ++r) {
 #pragma unroll
           for (int p = 0; p < 2; ++p) {
-            DecodeLane(w[r][p][j], lut, wv[r][p]);
+            Traits::DecodeLane(w[r][p][j], lut, wv[r][p]);
           }
         }
 #pragma unroll
@@ -895,7 +963,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisGatedBucketKernel(
 /// Weights are decoded once per K block into F16 LDS with the TQ2 block scale
 /// folded in; activations are staged as F16 rows.  LDS rows are padded by 16
 /// halfs so lanes addressing different rows hit different banks.
-template<int K>
+template<class Traits, int K>
 __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
     const std::uint8_t* __restrict__ gate,
     const std::uint8_t* __restrict__ up, const __half* __restrict__ x_rot,
@@ -907,7 +975,7 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
   static_assert(K % kTrellisBlock == 0);
   constexpr int kLdsStride = 144;
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::uint32_t expert = blockIdx.y;
   const std::int32_t begin = offsets[expert];
   const std::int32_t end = offsets[expert + 1];
@@ -958,16 +1026,16 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
         const int seg = task & 7;
         const auto* rowp =
             matrix + static_cast<std::size_t>(row_base + row) * kRowBytes;
-        std::uint32_t code;
+        typename Traits::Code code;
         if (seg == 0) {
           float d;
-          LoadLane(rowp, b, seg, d, code);
+          Traits::LoadLane(rowp, b, seg, d, code);
           s_d[row] = d;
         } else {
-          code = LoadCode(rowp, b, seg);
+          code = Traits::LoadCode(rowp, b, seg);
         }
         Half2 h[8];
-        DecodeLane(code, lut, h);
+        Traits::DecodeLane(code, lut, h);
         auto* dst = reinterpret_cast<Half2*>(&s_w[row][seg * 16]);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -1048,7 +1116,7 @@ __launch_bounds__(256) __global__ void TrellisGatedWmma64Kernel(
 /// Down projection on one expert's bucket with the same 128x64 WMMA tile as
 /// the gate/up kernel. `x_rot` holds the already-rotated per-slot inputs, one
 /// row per slot; `sorted` maps bucket positions back to those slot rows.
-template<int K>
+template<class Traits, int K>
 __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
     const std::uint8_t* __restrict__ w,
     const __half* __restrict__ x_rot,
@@ -1059,7 +1127,7 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
   static_assert(K % kTrellisBlock == 0);
   constexpr int kLdsStride = 144;
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::uint32_t expert = blockIdx.y;
   const std::int32_t begin = offsets[expert];
   const std::int32_t end = offsets[expert + 1];
@@ -1108,16 +1176,16 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
         const int seg = task & 7;
         const auto* rowp =
             matrix + static_cast<std::size_t>(row_base + row) * kRowBytes;
-        std::uint32_t code;
+        typename Traits::Code code;
         if (seg == 0) {
           float d;
-          LoadLane(rowp, b, seg, d, code);
+          Traits::LoadLane(rowp, b, seg, d, code);
           s_d[row] = d;
         } else {
-          code = LoadCode(rowp, b, seg);
+          code = Traits::LoadCode(rowp, b, seg);
         }
         Half2 h[8];
-        DecodeLane(code, lut, h);
+        Traits::DecodeLane(code, lut, h);
         auto* dst = reinterpret_cast<Half2*>(&s_w[row][seg * 16]);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -1193,7 +1261,7 @@ __launch_bounds__(256) __global__ void TrellisDownWmma64Kernel(
 }
 
 /// Down over one expert's bucket: blockIdx.y is the expert, blockIdx.x is the
-template<int K, int kRowsPerWave, int G>
+template<class Traits, int K, int kRowsPerWave, int G>
 __launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
     const std::uint8_t* __restrict__ w, const float* __restrict__ x,
     const float* __restrict__ signs,
@@ -1203,7 +1271,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
     std::uint32_t m, std::size_t expert_stride) {
   static_assert(K % kTrellisBlock == 0 && kRowsPerWave % 8 == 0);
   constexpr int kBlocks = K / kTrellisBlock;
-  constexpr std::size_t kRowBytes = kBlocks * kTrellisBlockBytes;
+  constexpr std::size_t kRowBytes = kBlocks * Traits::kBlockBytes;
   const std::uint32_t expert = blockIdx.y;
   const std::int32_t begin = offsets[expert];
   const std::int32_t end = offsets[expert + 1];
@@ -1237,7 +1305,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
     __syncthreads();
     for (int i = 0; i < kRowsPerWave; i += 8) {
       float d[2][kBlocks];
-      std::uint32_t code[2][kBlocks];
+      typename Traits::Code code[2][kBlocks];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const std::uint8_t* row =
@@ -1245,7 +1313,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
             static_cast<std::size_t>(row0 + i + 4 * r + lane_group) * kRowBytes;
 #pragma unroll
         for (int b = 0; b < kBlocks; ++b) {
-          LoadLane(row, b, l, d[r][b], code[r][b]);
+          Traits::LoadLane(row, b, l, d[r][b], code[r][b]);
         }
       }
       float acc[G][2] = {};
@@ -1254,7 +1322,7 @@ __launch_bounds__(kBlockThreads) __global__ void TrellisDownBucketKernel(
         Half2 wv[2][8];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-          DecodeLane(code[r][b], lut, wv[r]);
+          Traits::DecodeLane(code[r][b], lut, wv[r]);
         }
 #pragma unroll
         for (int g = 0; g < G; ++g) {
@@ -1333,67 +1401,77 @@ bool TrellisGatedProj(const void* gate, const void* up, const float* x,
                       const float* signs, const std::uint32_t* codebook,
                       const std::int32_t* ids, float* gate_out, float* up_out,
                       std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-                      std::uint32_t used, hipStream_t stream) {
+                      std::uint32_t used, hipStream_t stream, bool tqp6) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
-  if (codebook == nullptr || k != 2560 || m % kRows != 0 || tokens == 0 ||
-      used == 0 || used > 32 || tokens * used > kMaxGroupSlots) {
-    return false;
-  }
-  const dim3 grid(m / kRows, tokens * used);
-  const auto launch = [&](auto kernel) {
-    hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
-                       static_cast<const std::uint8_t*>(gate),
-                       static_cast<const std::uint8_t*>(up), x, signs, codebook,
-                       ids, gate_out, up_out, m, tokens, used, std::size_t{0});
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (codebook == nullptr || k != 2560 || m % kRows != 0 || tokens == 0 ||
+        used == 0 || used > 32 || tokens * used > kMaxGroupSlots) {
+      return false;
+    }
+    const dim3 grid(m / kRows, tokens * used);
+    const auto launch = [&](auto kernel) {
+      hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
+                         static_cast<const std::uint8_t*>(gate),
+                         static_cast<const std::uint8_t*>(up), x, signs,
+                         codebook, ids, gate_out, up_out, m, tokens, used,
+                         std::size_t{0});
+    };
+    switch (GroupRows(tokens, 4)) {
+      case 1:
+        launch(TrellisGatedVecKernel<Traits, 2560, kRowsPerWave, 1>);
+        break;
+      case 2:
+        launch(TrellisGatedVecKernel<Traits, 2560, kRowsPerWave, 2>);
+        break;
+      default:
+        launch(TrellisGatedVecKernel<Traits, 2560, kRowsPerWave, 4>);
+        break;
+    }
+    return true;
   };
-  switch (GroupRows(tokens, 4)) {
-    case 1:
-      launch(TrellisGatedVecKernel<2560, kRowsPerWave, 1>);
-      break;
-    case 2:
-      launch(TrellisGatedVecKernel<2560, kRowsPerWave, 2>);
-      break;
-    default:
-      launch(TrellisGatedVecKernel<2560, kRowsPerWave, 4>);
-      break;
-  }
-  return true;
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 bool TrellisDownVec(const void* w, const float* x, const float* signs,
                     const std::uint32_t* codebook, const std::int32_t* ids,
                     float* out, std::uint32_t m, std::uint32_t k,
                     std::uint32_t tokens, std::uint32_t used,
-                    hipStream_t stream, std::size_t expert_stride) {
+                    hipStream_t stream, bool tqp6,
+                    std::size_t expert_stride) {
   constexpr int kRowsPerWave = 16;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
-  if (codebook == nullptr || k != 640 || m % kRows != 0 || tokens == 0 ||
-      used == 0 || tokens * used > kMaxGroupSlots) {
-    return false;
-  }
-  const std::uint32_t slots = tokens * used;
-  const dim3 grid(m / kRows, slots);
-  const auto launch = [&](auto kernel) {
-    hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
-                       static_cast<const std::uint8_t*>(w), x, signs, codebook,
-                       ids, out, m, slots, expert_stride);
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (codebook == nullptr || k != 640 || m % kRows != 0 || tokens == 0 ||
+        used == 0 || tokens * used > kMaxGroupSlots) {
+      return false;
+    }
+    const std::uint32_t slots = tokens * used;
+    const dim3 grid(m / kRows, slots);
+    const auto launch = [&](auto kernel) {
+      hipLaunchKernelGGL(kernel, grid, dim3(kBlockThreads), 0, stream,
+                         static_cast<const std::uint8_t*>(w), x, signs,
+                         codebook, ids, out, m, slots, expert_stride);
+    };
+    switch (GroupRows(tokens, 8)) {
+      case 1:
+        launch(TrellisDownVecKernel<Traits, 640, kRowsPerWave, 1>);
+        break;
+      case 2:
+        launch(TrellisDownVecKernel<Traits, 640, kRowsPerWave, 2>);
+        break;
+      case 4:
+        launch(TrellisDownVecKernel<Traits, 640, kRowsPerWave, 4>);
+        break;
+      default:
+        launch(TrellisDownVecKernel<Traits, 640, kRowsPerWave, 8>);
+        break;
+    }
+    return true;
   };
-  switch (GroupRows(tokens, 8)) {
-    case 1:
-      launch(TrellisDownVecKernel<640, kRowsPerWave, 1>);
-      break;
-    case 2:
-      launch(TrellisDownVecKernel<640, kRowsPerWave, 2>);
-      break;
-    case 4:
-      launch(TrellisDownVecKernel<640, kRowsPerWave, 4>);
-      break;
-    default:
-      launch(TrellisDownVecKernel<640, kRowsPerWave, 8>);
-      break;
-  }
-  return true;
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 void TrellisRotateRows(const float* in_f32, const __half* in_f16, __half* out,
@@ -1432,23 +1510,27 @@ bool TrellisGatedProjBucketed(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream) {
+    std::uint32_t used, hipStream_t stream, bool tqp6) {
   constexpr int kRowsPerWave = 8;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
-  if (gate == nullptr || up == nullptr || x_rot == nullptr ||
-      codebook == nullptr || sorted == nullptr || offsets == nullptr ||
-      num_experts == 0 || k != 2560 || m % kRows != 0 || tokens == 0 ||
-      used == 0 || used > 32) {
-    return false;
-  }
-  const dim3 grid(m / kRows, num_experts);
-  hipLaunchKernelGGL((TrellisGatedBucketKernel<2560, kRowsPerWave, 12>), grid,
-                     dim3(kBlockThreads), 0, stream,
-                     static_cast<const std::uint8_t*>(gate),
-                     static_cast<const std::uint8_t*>(up), x_rot, codebook,
-                     sorted, offsets, gate_out, up_out, m, used,
-                     std::size_t{0});
-  return true;
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (gate == nullptr || up == nullptr || x_rot == nullptr ||
+        codebook == nullptr || sorted == nullptr || offsets == nullptr ||
+        num_experts == 0 || k != 2560 || m % kRows != 0 || tokens == 0 ||
+        used == 0 || used > 32) {
+      return false;
+    }
+    const dim3 grid(m / kRows, num_experts);
+    hipLaunchKernelGGL((TrellisGatedBucketKernel<Traits, 2560, kRowsPerWave, 12>),
+                       grid, dim3(kBlockThreads), 0, stream,
+                       static_cast<const std::uint8_t*>(gate),
+                       static_cast<const std::uint8_t*>(up), x_rot, codebook,
+                       sorted, offsets, gate_out, up_out, m, used,
+                       std::size_t{0});
+    return true;
+  };
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 bool TrellisGatedProjBucketedWmma(
@@ -1456,20 +1538,25 @@ bool TrellisGatedProjBucketedWmma(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream) {
-  if (gate == nullptr || up == nullptr || x_rot == nullptr ||
-      codebook == nullptr || sorted == nullptr || offsets == nullptr ||
-      num_experts == 0 || k != 2560 || m % 128 != 0 || tokens == 0 ||
-      used == 0 || used > 32) {
-    return false;
-  }
-  const dim3 grid(m / 128, num_experts, 2);
-  hipLaunchKernelGGL((TrellisGatedWmma64Kernel<2560>), grid, dim3(256), 0,
-                     stream, static_cast<const std::uint8_t*>(gate),
-                     static_cast<const std::uint8_t*>(up), x_rot, codebook,
-                     sorted, offsets, gate_out, up_out, m, used,
-                     std::size_t{0});
-  return true;
+    std::uint32_t used, hipStream_t stream, bool tqp6) {
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (gate == nullptr || up == nullptr || x_rot == nullptr ||
+        codebook == nullptr || sorted == nullptr || offsets == nullptr ||
+        num_experts == 0 || k != 2560 || m % 128 != 0 || tokens == 0 ||
+        used == 0 || used > 32) {
+      return false;
+    }
+    const dim3 grid(m / 128, num_experts, 2);
+    hipLaunchKernelGGL((TrellisGatedWmma64Kernel<Traits, 2560>), grid,
+                       dim3(256), 0, stream,
+                       static_cast<const std::uint8_t*>(gate),
+                       static_cast<const std::uint8_t*>(up), x_rot, codebook,
+                       sorted, offsets, gate_out, up_out, m, used,
+                       std::size_t{0});
+    return true;
+  };
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 bool TrellisDownVecBucketed(const void* w, const float* x,
@@ -1479,21 +1566,25 @@ bool TrellisDownVecBucketed(const void* w, const float* x,
                             const std::int32_t* offsets,
                             std::uint32_t num_experts, float* out,
                             std::uint32_t m, std::uint32_t k,
-                            std::uint32_t rows, hipStream_t stream,
+                            std::uint32_t rows, hipStream_t stream, bool tqp6,
                             std::size_t expert_stride) {
   constexpr int kRowsPerWave = 16;
   constexpr std::uint32_t kRows = kWaves * kRowsPerWave;
-  if (w == nullptr || x == nullptr || signs == nullptr ||
-      codebook == nullptr || sorted == nullptr || offsets == nullptr ||
-      num_experts == 0 || k != 640 || m % kRows != 0 || rows == 0) {
-    return false;
-  }
-  const dim3 grid(m / kRows, num_experts);
-  hipLaunchKernelGGL((TrellisDownBucketKernel<640, kRowsPerWave, 24>), grid,
-                     dim3(kBlockThreads), 0, stream,
-                     static_cast<const std::uint8_t*>(w), x, signs, codebook,
-                     sorted, offsets, out, m, expert_stride);
-  return true;
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (w == nullptr || x == nullptr || signs == nullptr ||
+        codebook == nullptr || sorted == nullptr || offsets == nullptr ||
+        num_experts == 0 || k != 640 || m % kRows != 0 || rows == 0) {
+      return false;
+    }
+    const dim3 grid(m / kRows, num_experts);
+    hipLaunchKernelGGL((TrellisDownBucketKernel<Traits, 640, kRowsPerWave, 24>),
+                       grid, dim3(kBlockThreads), 0, stream,
+                       static_cast<const std::uint8_t*>(w), x, signs, codebook,
+                       sorted, offsets, out, m, expert_stride);
+    return true;
+  };
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
@@ -1502,18 +1593,22 @@ bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
                              const std::int32_t* offsets,
                              std::uint32_t num_experts, float* out,
                              std::uint32_t m, std::uint32_t k,
-                             std::uint32_t rows, hipStream_t stream,
+                             std::uint32_t rows, hipStream_t stream, bool tqp6,
                              std::size_t expert_stride) {
-  if (w == nullptr || x_rot == nullptr || codebook == nullptr ||
-      sorted == nullptr || offsets == nullptr || num_experts == 0 ||
-      k != 640 || m % 128 != 0 || rows == 0) {
-    return false;
-  }
-  const dim3 grid(m / 128, num_experts);
-  hipLaunchKernelGGL((TrellisDownWmma64Kernel<640>), grid, dim3(256), 0,
-                     stream, static_cast<const std::uint8_t*>(w), x_rot,
-                     codebook, sorted, offsets, out, m, expert_stride);
-  return true;
+  const auto run = [&](auto traits) -> bool {
+    using Traits = decltype(traits);
+    if (w == nullptr || x_rot == nullptr || codebook == nullptr ||
+        sorted == nullptr || offsets == nullptr || num_experts == 0 ||
+        k != 640 || m % 128 != 0 || rows == 0) {
+      return false;
+    }
+    const dim3 grid(m / 128, num_experts);
+    hipLaunchKernelGGL((TrellisDownWmma64Kernel<Traits, 640>), grid, dim3(256),
+                       0, stream, static_cast<const std::uint8_t*>(w), x_rot,
+                       codebook, sorted, offsets, out, m, expert_stride);
+    return true;
+  };
+  return tqp6 ? run(Tqp6Traits{}) : run(Tq2Traits{});
 }
 
 void TrellisZeroInvalidRows(const std::int32_t* ids, std::uint32_t rows,

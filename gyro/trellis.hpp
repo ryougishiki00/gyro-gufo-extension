@@ -37,7 +37,8 @@ bool TrellisGatedProj(const void* gate, const void* up, const float* x,
                       const float* signs, const std::uint32_t* codebook,
                       const std::int32_t* ids, float* gate_out, float* up_out,
                       std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-                      std::uint32_t used, hipStream_t stream);
+                      std::uint32_t used, hipStream_t stream,
+                      bool tqp6 = false);
 
 /// Routed TQ2_T down projection of the tokens * used independent slot rows:
 /// out[s][r] = w_e·x_s, e = ids[s], for m = hidden rows of k = expert width
@@ -46,7 +47,8 @@ bool TrellisDownVec(const void* w, const float* x, const float* signs,
                     const std::uint32_t* codebook, const std::int32_t* ids,
                     float* out, std::uint32_t m, std::uint32_t k,
                     std::uint32_t tokens, std::uint32_t used,
-                    hipStream_t stream, std::size_t expert_stride = 0);
+                    hipStream_t stream, bool tqp6 = false,
+                    std::size_t expert_stride = 0);
 
 /// out[r] = T·x[r] as F16 for `rows` rows of k (k % 128 == 0), for direct
 /// comparisons against the rotated-weight reference.
@@ -72,7 +74,7 @@ bool TrellisGatedProjBucketed(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream);
+    std::uint32_t used, hipStream_t stream, bool tqp6 = false);
 
 /// WMMA variant of TrellisGatedProjBucketed: 128 weight rows x 64 tokens per
 /// block, F16 weights decoded into LDS and F16 WMMA over 16x16 tiles. Requires
@@ -82,7 +84,7 @@ bool TrellisGatedProjBucketedWmma(
     const std::uint32_t* codebook, const std::int32_t* sorted,
     const std::int32_t* offsets, std::uint32_t num_experts, float* gate_out,
     float* up_out, std::uint32_t m, std::uint32_t k, std::uint32_t tokens,
-    std::uint32_t used, hipStream_t stream);
+    std::uint32_t used, hipStream_t stream, bool tqp6 = false);
 
 /// Expert-bucketed routed down projection for full prefill batches: each
 /// block owns one expert and a row tile, and walks its sorted slot rows in
@@ -94,6 +96,7 @@ bool TrellisDownVecBucketed(const void* w, const float* x, const float* signs,
                             std::uint32_t num_experts, float* out,
                             std::uint32_t m, std::uint32_t k,
                             std::uint32_t rows, hipStream_t stream,
+                            bool tqp6 = false,
                             std::size_t expert_stride = 0);
 
 /// WMMA variant of TrellisDownVecBucketed: 128 output rows x 64 slots per
@@ -106,6 +109,7 @@ bool TrellisDownWmmaBucketed(const void* w, const __half* x_rot,
                              std::uint32_t num_experts, float* out,
                              std::uint32_t m, std::uint32_t k,
                              std::uint32_t rows, hipStream_t stream,
+                             bool tqp6 = false,
                              std::size_t expert_stride = 0);
 
 /// Writes zero output rows for assignments whose expert id is outside

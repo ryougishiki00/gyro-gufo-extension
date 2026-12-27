@@ -82,7 +82,7 @@ bool ProbeFlashNextGyroGguf(const GgufReader& reader) {
   std::size_t trellis = 0;
   ForExpertTensors(reader, trunk_layers, [&](const auto& t) {
     ++experts;
-    if (IsTQ2T(t.type)) {
+    if (IsGyro(t.type)) {
       ++trellis;
     }
   });

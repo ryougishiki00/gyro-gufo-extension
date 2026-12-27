@@ -21,6 +21,7 @@ struct TqFormat {
   std::uint32_t experts{0};      ///< Stacked expert matrices.
   std::size_t row_bytes{0};      ///< Encoded bytes of one expert row.
   Role role{Role::kGate};
+  bool tqp6{false};              ///< TQP6 (TQ3) pair-trellis layout, 50 B block.
 };
 
 /// The artifact's `prism.hadamard.*` metadata, decoded once at bind time.

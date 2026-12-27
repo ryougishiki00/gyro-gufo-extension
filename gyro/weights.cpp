@@ -113,15 +113,14 @@ struct Binder {
       return t;
     }
     Role role{};
-    const bool gyro = info->type == kTQ2T &&
-                      ExpertRole(info->name, &role);
+    const bool gyro = IsGyro(info->type) && ExpertRole(info->name, &role);
     bool type_ok = false;
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
     const Format format =
         gyro ? Format{static_cast<std::uint32_t>(kBlock),
-                      static_cast<std::uint32_t>(kTQ2TBlockBytes)}
+                      static_cast<std::uint32_t>(tq_block_bytes(TypeId(info->type)))}
              : StorageOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       Fail("tensor " + name + " has unsupported format " +
@@ -148,6 +147,7 @@ struct Binder {
       fmt.row_bytes =
           ::gufo::ext::flash_next_gyro::EncodedSizeBytes(info->type, static_cast<std::uint64_t>(cols));
       fmt.role = role;
+      fmt.tqp6 = IsTQP6(info->type);
       t.format_state = &fmt;
     }
     // Locate the shard so disk readers can address the payload directly, and
@@ -202,7 +202,7 @@ struct Binder {
     const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
                         GgmlType::kF32};
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0, kTQ2T};
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, kTQ2T, kTQP6};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -380,9 +380,9 @@ void ApplyRotation(const RotationState& rotation, TensorRef& t, Binder& b,
   ++*bound;
   auto* fmt = const_cast<TqFormat*>(gyro::FormatOf(t.format_state));
   fmt->signs = rotation.For(static_cast<std::uint32_t>(t.cols));
-  if (!IsTQ2T(t.type) || fmt->signs == nullptr) {
+  if (!IsGyro(t.type) || fmt->signs == nullptr) {
     b.Fail("rotated tensor " + std::string(t.name) +
-           " has no matching TQ2_T kernel or sign vector");
+           " has no matching Gyro kernel or sign vector");
   }
 }
 
@@ -390,7 +390,7 @@ void ApplyRotation(const RotationState& rotation, TensorRef& t, Binder& b,
 
 std::size_t GyroBytes(const TensorRef& t) noexcept {
   const auto* fmt = FormatOf(t.format_state);
-  if (fmt == nullptr || !IsTQ2T(t.type))
+  if (fmt == nullptr || !IsGyro(t.type))
     return 0;
   return fmt->row_bytes * static_cast<std::size_t>(t.rows) *
          static_cast<std::size_t>(t.experts);
