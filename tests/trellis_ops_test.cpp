@@ -291,8 +291,10 @@ int main() {
   }
   double wm_vec_max = 0.0;
   for (std::size_t i = 0; i < gate_wm.size(); ++i) {
-    wm_vec_max = std::max(wm_vec_max, std::fabs(gwm[i] - gb[i]));
-    wm_vec_max = std::max(wm_vec_max, std::fabs(uwm[i] - ub[i]));
+    wm_vec_max = std::max(wm_vec_max,
+                          static_cast<double>(std::fabs(gwm[i] - gb[i])));
+    wm_vec_max = std::max(wm_vec_max,
+                          static_cast<double>(std::fabs(uwm[i] - ub[i])));
   }
   std::cout << "WMMA max abs error " << wm_max_abs << " normalized "
             << wm_max_norm << " vs vector " << wm_vec_max << "\n";
