@@ -270,19 +270,27 @@ int main() {
     throw std::runtime_error("WMMA bucketed gated projection was rejected");
   auto gwm = Download(gate_wm_d, gate_wm.size());
   auto uwm = Download(up_wm_d, up_wm.size());
+  double wm_max_abs = 0.0;
+  double wm_max_norm = 0.0;
   for (std::size_t s = 0; s < kSlots; ++s) {
     const std::size_t e = static_cast<std::size_t>(ids[s]);
     for (std::uint32_t r = 0; r < kFfn; ++r) {
-      CheckClose(gwm[s * kFfn + r],
-                 Dot(gate_w.rows.data() + (e * kFfn + r) * kHidden,
-                     xr.data() + (s / kUsed) * kHidden, kHidden),
-                 "WMMA gate output");
-      CheckClose(uwm[s * kFfn + r],
-                 Dot(up_w.rows.data() + (e * kFfn + r) * kHidden,
-                     xr.data() + (s / kUsed) * kHidden, kHidden),
-                 "WMMA up output");
+      const double wg = Dot(gate_w.rows.data() + (e * kFfn + r) * kHidden,
+                            xr.data() + (s / kUsed) * kHidden, kHidden);
+      const double wu = Dot(up_w.rows.data() + (e * kFfn + r) * kHidden,
+                            xr.data() + (s / kUsed) * kHidden, kHidden);
+      const double dg = std::fabs(gwm[s * kFfn + r] - wg);
+      const double du = std::fabs(uwm[s * kFfn + r] - wu);
+      wm_max_abs = std::max(wm_max_abs, std::max(dg, du));
+      wm_max_norm = std::max(wm_max_norm,
+                             std::max(dg / std::max(1.0, std::fabs(wg)),
+                                      du / std::max(1.0, std::fabs(wu))));
+      if (dg > 2e-2 || du > 2e-2)
+        throw std::runtime_error("WMMA output error too large");
     }
   }
+  std::cout << "WMMA max abs error " << wm_max_abs << " normalized "
+            << wm_max_norm << "\n";
 
   if (!q::TrellisDownVecBucketed(
           down_d, act_d, sf_d, cb_d, sorted_d, offsets_d, kExperts, down_b_d,
