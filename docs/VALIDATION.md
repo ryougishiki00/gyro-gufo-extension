@@ -1,5 +1,9 @@
 # Validation record (thin extension)
 
+> Historical bring-up record. It predates TQ3/TQP5–7, steering, prefill
+> optimizations and the custom KV8 branch. Current performance and accuracy
+> measurements are in [`PERFORMANCE.md`](PERFORMANCE.md).
+
 Build host: `/home/sam/projects/repos/gufo-thin` at upstream main `00fd89c`,
 HIP build `build/gpu-test` targeting `gfx1151` with ROCm 7.2.4. Extension:
 `/home/sam/projects/repos/gyro-gufo-thin`, branch `feat/shared-runtime`.
