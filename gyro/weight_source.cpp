@@ -12,6 +12,7 @@
 
 #include <gufo/ext/families/qwen/models/flash_next/ngram.hpp>
 #include <gufo/ext/families/qwen/text/tokenizer.hpp>
+#include <gufo/ext/gguf_identity.hpp>
 
 #include "gyro/probe.hpp"
 #include "gyro/tq_types.hpp"
@@ -115,6 +116,16 @@ public:
                          : std::span<const GgufMappedRegion>{};
     return reader_ ? reader_->GetMappedRegions()
                    : std::span<const GgufMappedRegion>{};
+  }
+
+  [[nodiscard]] std::string Identity() const override {
+    if (reader_ == nullptr)
+      return {};
+    try {
+      return ::gufo::core::GgufIdentityHex(*reader_);
+    } catch (const std::exception&) {
+      return {};
+    }
   }
 
   fn::Tensor Upload(const TensorRef& t, const fn::UploadHint& hint,
