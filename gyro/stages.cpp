@@ -107,6 +107,10 @@ Layout Plan(const fn::Limits& limits) {
 
 class GyroStages final : public fn::Stages {
 public:
+  [[nodiscard]] std::uint32_t Hooks() const override {
+    return fn::kSteering;
+  }
+
   [[nodiscard]] std::size_t ScratchBytes(const fn::Limits& limits) const override {
     return Plan(limits).total;
   }
