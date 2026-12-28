@@ -92,6 +92,19 @@
         "flash-next-gyro-m"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--kv-cache-type",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "flash-next-gyro-m"
+      ],
+      "help": "KV cache storage: f16 (default) or q8_0"
     }
   ],
   "targets": {
